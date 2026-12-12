@@ -133,3 +133,33 @@ async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None
             logger.info("✅ Message sent to main group as fallback (silent: %s)", silent)
         except Exception as fallback_error:
             logger.error("❌ Failed to send message even as fallback: %s", fallback_error)
+
+# --- Callback query helpers ---
+# Telegram only accepts one answer per button press. Handlers answer through
+# answer_callback_once() so a specific alert ("This is not your search") can be
+# shown, and the dispatcher's final catch-all answer becomes a no-op.
+_answered_callbacks: set = set()
+
+
+async def answer_callback_once(query, text: str = None, show_alert: bool = False):
+    """Answer a callback query at most once; later calls are ignored."""
+    if query.id in _answered_callbacks:
+        return
+    _answered_callbacks.add(query.id)
+    try:
+        await query.answer(text=text, show_alert=show_alert)
+    except Exception as e:
+        logger.debug("Callback answer failed (query may be too old): %s", e)
+
+
+def forget_callback(query):
+    """Drop answer tracking for a finished callback query."""
+    _answered_callbacks.discard(query.id)
+
+
+async def edit_card(query, text: str, parse_mode=None, reply_markup=None):
+    """Edit a bot message whether it is a photo card (caption) or plain text."""
+    if query.message and query.message.photo:
+        await query.edit_message_caption(caption=text, parse_mode=parse_mode, reply_markup=reply_markup)
+    else:
+        await query.edit_message_text(text, parse_mode=parse_mode, reply_markup=reply_markup)

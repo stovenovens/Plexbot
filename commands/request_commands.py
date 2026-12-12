@@ -442,7 +442,7 @@ class RequestManager:
             base_url = RADARR_URL.rstrip('/')
             headers = {"X-Api-Key": RADARR_API_KEY}
 
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/rootfolder"
@@ -454,10 +454,14 @@ class RequestManager:
                             return folders, None
                         elif resp.status_code == 404:
                             continue
+                        else:
+                            # The server answered, so it isn't offline - report what it said
+                            logger.error("❌ Radarr root folders API %s returned %d: %s", api_version, resp.status_code, resp.text[:300])
+                            return None, f"Radarr returned an error (HTTP {resp.status_code}). Check the API key and that Radarr is healthy."
                     except Exception:
                         continue
 
-                return None, "Server is offline. Please use /on to wake it up, then try again."
+                return None, "Couldn't reach Radarr. The server may be offline - use /on to wake it, then try again."
 
         except Exception as e:
             logger.error("❌ Radarr root folders fetch failed: %s", e)
@@ -472,7 +476,7 @@ class RequestManager:
             base_url = RADARR_URL.rstrip('/')
             headers = {"X-Api-Key": RADARR_API_KEY}
 
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/qualityprofile"
@@ -484,10 +488,14 @@ class RequestManager:
                             return profiles, None
                         elif resp.status_code == 404:
                             continue
+                        else:
+                            # The server answered, so it isn't offline - report what it said
+                            logger.error("❌ Radarr quality profiles API %s returned %d: %s", api_version, resp.status_code, resp.text[:300])
+                            return None, f"Radarr returned an error (HTTP {resp.status_code}). Check the API key and that Radarr is healthy."
                     except Exception:
                         continue
 
-                return None, "Server is offline. Please use /on to wake it up, then try again."
+                return None, "Couldn't reach Radarr. The server may be offline - use /on to wake it, then try again."
 
         except Exception as e:
             logger.error("❌ Radarr quality profiles fetch failed: %s", e)
@@ -502,7 +510,7 @@ class RequestManager:
             base_url = SONARR_URL.rstrip('/')
             headers = {"X-Api-Key": SONARR_API_KEY}
 
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/rootfolder"
@@ -514,10 +522,14 @@ class RequestManager:
                             return folders, None
                         elif resp.status_code == 404:
                             continue
+                        else:
+                            # The server answered, so it isn't offline - report what it said
+                            logger.error("❌ Sonarr root folders API %s returned %d: %s", api_version, resp.status_code, resp.text[:300])
+                            return None, f"Sonarr returned an error (HTTP {resp.status_code}). Check the API key and that Sonarr is healthy."
                     except Exception:
                         continue
 
-                return None, "Server is offline. Please use /on to wake it up, then try again."
+                return None, "Couldn't reach Sonarr. The server may be offline - use /on to wake it, then try again."
 
         except Exception as e:
             logger.error("❌ Sonarr root folders fetch failed: %s", e)
@@ -532,7 +544,7 @@ class RequestManager:
             base_url = SONARR_URL.rstrip('/')
             headers = {"X-Api-Key": SONARR_API_KEY}
 
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/qualityprofile"
@@ -544,10 +556,14 @@ class RequestManager:
                             return profiles, None
                         elif resp.status_code == 404:
                             continue
+                        else:
+                            # The server answered, so it isn't offline - report what it said
+                            logger.error("❌ Sonarr quality profiles API %s returned %d: %s", api_version, resp.status_code, resp.text[:300])
+                            return None, f"Sonarr returned an error (HTTP {resp.status_code}). Check the API key and that Sonarr is healthy."
                     except Exception:
                         continue
 
-                return None, "Server is offline. Please use /on to wake it up, then try again."
+                return None, "Couldn't reach Sonarr. The server may be offline - use /on to wake it, then try again."
 
         except Exception as e:
             logger.error("❌ Sonarr quality profiles fetch failed: %s", e)
@@ -562,14 +578,18 @@ class RequestManager:
             base_url = RADARR_URL.rstrip('/')
             headers = {"X-Api-Key": RADARR_API_KEY}
             
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/movie"
                     try:
-                        resp = await client.get(url, headers=headers)
+                        # Filter server-side by ID instead of downloading the whole library.
+                        # Older versions ignore the filter; the loop below still matches by ID.
+                        resp = await client.get(url, headers=headers, params={"tmdbId": tmdb_id})
                         if resp.status_code == 200:
                             movies = resp.json()
+                            if isinstance(movies, dict):
+                                movies = [movies]
                             for movie in movies:
                                 if movie.get("tmdbId") == tmdb_id:
                                     return True, movie
@@ -594,14 +614,18 @@ class RequestManager:
             base_url = SONARR_URL.rstrip('/')
             headers = {"X-Api-Key": SONARR_API_KEY}
             
-            async with AsyncClient() as client:
+            async with AsyncClient(timeout=15.0) as client:
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/series"
                     try:
-                        resp = await client.get(url, headers=headers)
+                        # Filter server-side by ID instead of downloading the whole library.
+                        # Older versions ignore the filter; the loop below still matches by ID.
+                        resp = await client.get(url, headers=headers, params={"tvdbId": tvdb_id})
                         if resp.status_code == 200:
                             series_list = resp.json()
+                            if isinstance(series_list, dict):
+                                series_list = [series_list]
                             for series in series_list:
                                 if series.get("tvdbId") == tvdb_id:
                                     return True, series

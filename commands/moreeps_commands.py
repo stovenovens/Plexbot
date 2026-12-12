@@ -11,7 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from httpx import AsyncClient
 
 from config import SONARR_URL, SONARR_API_KEY, SILENT_NOTIFICATIONS, GROUP_CHAT_ID, BOT_TOPIC_ID
-from utils.helpers import send_command_response, escape_md
+from utils.helpers import send_command_response, escape_md, answer_callback_once, forget_callback
 
 logger = logging.getLogger(__name__)
 
@@ -576,7 +576,8 @@ async def show_season_episodes(query, session_id, season_number):
 async def handle_moreeps_callback(update, context: CallbackContext):
     """Handle all moreeps-related callback queries"""
     query = update.callback_query
-    await query.answer()
+    # Not answered here: handlers may need to answer with an alert
+    # ("not your search", "no episodes selected"); the finally block answers otherwise.
 
     callback_data = query.data
     user_id = update.effective_user.id
@@ -627,8 +628,11 @@ async def handle_moreeps_callback(update, context: CallbackContext):
         logger.error("Moreeps callback error: %s", e)
         try:
             await query.edit_message_text(f"❌ Error: {str(e)}")
-        except:
+        except Exception:
             pass
+    finally:
+        await answer_callback_once(query)
+        forget_callback(query)
 
 
 async def handle_series_pick(query, callback_data, user_id, update, context):
@@ -647,7 +651,7 @@ async def handle_series_pick(query, callback_data, user_id, update, context):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     matches = session.get("matches", [])
@@ -678,7 +682,7 @@ async def handle_season_pick(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     await show_season_episodes(query, session_id, season_number)
@@ -697,7 +701,7 @@ async def handle_monitor_all_seasons(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     title = session.get("title", "Unknown")
@@ -770,7 +774,7 @@ async def handle_monitor_all_in_season(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     title = session.get("title", "Unknown")
@@ -840,7 +844,7 @@ async def handle_monitor_missing_in_season(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     title = session.get("title", "Unknown")
@@ -910,7 +914,7 @@ async def handle_episode_toggle(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     # Toggle selection
@@ -930,7 +934,7 @@ async def handle_episode_toggle(query, callback_data, user_id):
             break
 
     if season_number is None:
-        await query.answer("❌ Episode not found.", show_alert=True)
+        await answer_callback_once(query, "❌ Episode not found.", show_alert=True)
         return
 
     # Refresh the season episode view
@@ -951,7 +955,7 @@ async def handle_monitor_selected(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     title = session.get("title", "Unknown")
@@ -965,7 +969,7 @@ async def handle_monitor_selected(query, callback_data, user_id):
     ]
 
     if not selected_eps:
-        await query.answer("No episodes selected! Tap episodes to select them first.", show_alert=True)
+        await answer_callback_once(query, "No episodes selected! Tap episodes to select them first.", show_alert=True)
         return
 
     episode_ids = [ep["id"] for ep in selected_eps]
@@ -1020,7 +1024,7 @@ async def handle_back_to_seasons(query, callback_data, user_id):
         return
 
     if session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     # Clear episode selections when going back to season list
@@ -1111,7 +1115,7 @@ async def handle_moreeps_cancel(query, callback_data, user_id):
 
     session = moreeps_sessions.get(session_id)
     if session and session["user_id"] != user_id:
-        await query.answer("❌ This is not your search.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     moreeps_sessions.pop(session_id, None)

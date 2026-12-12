@@ -729,7 +729,7 @@ async def queue_command(update, context: CallbackContext):
                     for api_version in ["v3", "v2", "v1"]:
                         url = f"{base_url}/api/{api_version}/queue"
                         try:
-                            resp = await client.get(url, headers=headers)
+                            resp = await client.get(url, headers=headers, params={"pageSize": 1000})
                             if resp.status_code == 200:
                                 data = resp.json()
                                 radarr_items = data.get("records", [])
@@ -751,7 +751,7 @@ async def queue_command(update, context: CallbackContext):
                     for api_version in ["v3", "v2", "v1"]:
                         url = f"{base_url}/api/{api_version}/queue"
                         try:
-                            resp = await client.get(url, headers=headers)
+                            resp = await client.get(url, headers=headers, params={"pageSize": 1000})
                             if resp.status_code == 200:
                                 data = resp.json()
                                 sonarr_items = data.get("records", [])

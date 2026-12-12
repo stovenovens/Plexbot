@@ -39,6 +39,8 @@ async def on_startup(app):
     """Initialize scheduler and jobs on bot startup"""
     global scheduler
     scheduler = AsyncIOScheduler(timezone=MELBOURNE_TZ)
+    # Make the scheduler reachable from handlers/jobs (/debug, auto-shutdown recheck)
+    app.bot_data["scheduler"] = scheduler
 
     # Add auto-wake jobs with misfire grace period
     scheduler.add_job(

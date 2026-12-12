@@ -3,10 +3,10 @@ Server status checking and wake functionality
 Handles WOL, server status detection, and scheduled tasks
 """
 
+import asyncio
 import logging
 import paramiko
-import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from httpx import AsyncClient
 from wakeonlan import send_magic_packet
 from telegram import Bot
@@ -132,15 +132,27 @@ async def check_active_streams():
         # On error, assume there might be streams (safe default)
         return True, f"Error checking streams: {str(e)}"
 
+# sudo replies that mean the password/permissions are wrong - retrying other commands won't help
+_SUDO_AUTH_ERRORS = ("incorrect password", "sorry, try again", "is not in the sudoers",
+                     "not allowed to execute", "a password is required", "authentication failure")
+
+
 def execute_shutdown():
-    """Execute server shutdown via SSH - synchronous version for scheduler"""
+    """
+    Shut the server down over SSH. Blocking - call via shutdown_server() from async code.
+
+    Success is judged from sudo's exit status, not from output length:
+      - exit 0                  -> shutdown accepted
+      - connection dropped (-1) -> the server went down mid-command, also success
+      - sudo auth error         -> fail immediately with a clear message
+    """
+    if not (PLEX_SERVER_IP and PLEX_SSH_USER):
+        return False, "SSH shutdown not configured"
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         logger.info("🔌 Attempting to shutdown server %s", PLEX_SERVER_IP)
-
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
-        # Connect with timeout
         ssh.connect(
             PLEX_SERVER_IP,
             username=PLEX_SSH_USER,
@@ -148,57 +160,64 @@ def execute_shutdown():
             timeout=10
         )
 
-        # Try multiple shutdown methods
-        shutdown_commands = [
-            'sudo -S shutdown -h now',
-            'sudo -S poweroff',
-            'sudo -S systemctl poweroff'
-        ]
+        shutdown_commands = ['shutdown -h now', 'poweroff', 'systemctl poweroff']
+        last_error = "unknown error"
 
-        success = False
-        for i, cmd in enumerate(shutdown_commands):
+        for i, cmd in enumerate(shutdown_commands, start=1):
             try:
-                logger.info("🔌 Trying shutdown method %d: %s", i + 1, cmd)
-
-                stdin, stdout, stderr = ssh.exec_command(cmd, get_pty=True, timeout=30)
-
-                # Send password
-                stdin.write(PLEX_SSH_PASSWORD + '\n')
+                logger.info("🔌 Trying shutdown method %d: sudo %s", i, cmd)
+                # No PTY, so stderr stays separate; -p '' stops sudo printing a prompt
+                stdin, stdout, stderr = ssh.exec_command(f"sudo -S -p '' {cmd}", timeout=20)
+                stdin.write((PLEX_SSH_PASSWORD or "") + "\n")
                 stdin.flush()
+                stdin.channel.shutdown_write()
 
-                # Wait for command to process
-                time.sleep(2)
+                channel = stdout.channel
+                if not channel.status_event.wait(15):
+                    # Command accepted but still running - shutdown is underway
+                    logger.info("✅ Shutdown method %d still running after 15s - assuming shutdown underway", i)
+                    return True, "Shutdown initiated"
 
-                # Check output
-                error_output = stderr.read().decode('utf-8').strip()
-                stdout_output = stdout.read().decode('utf-8').strip()
+                exit_code = channel.recv_exit_status()
+                error_output = stderr.read().decode('utf-8', 'replace').strip()
+                logger.info("🔌 Method %d exit=%s stderr='%s'", i, exit_code, error_output)
 
-                logger.info("🔌 Command output: stdout='%s', stderr='%s'", stdout_output, error_output)
+                if exit_code in (0, -1):
+                    logger.info("✅ Shutdown command successful with method %d", i)
+                    return True, "Shutdown initiated"
 
-                # If no critical errors, consider successful
-                if not error_output or 'shutdown scheduled' in error_output.lower() or len(error_output) < 50:
-                    logger.info("✅ Shutdown command successful with method %d", i + 1)
-                    success = True
-                    break
-                else:
-                    logger.warning("⚠️ Method %d failed with error: %s", i + 1, error_output)
+                if any(marker in error_output.lower() for marker in _SUDO_AUTH_ERRORS):
+                    logger.error("❌ sudo rejected the password/permissions: %s", error_output)
+                    return False, "sudo password rejected or user not allowed to shut down"
+
+                last_error = error_output or f"exit code {exit_code}"
+                logger.warning("⚠️ Method %d failed: %s", i, last_error)
 
             except Exception as cmd_error:
-                logger.warning("⚠️ Shutdown method %d failed: %s", i + 1, str(cmd_error))
-                continue
+                # Connection dropping mid-command usually means the server is going down
+                if not (ssh.get_transport() and ssh.get_transport().is_active()):
+                    logger.info("✅ SSH connection closed during method %d - server shutting down", i)
+                    return True, "Shutdown initiated"
+                last_error = str(cmd_error)
+                logger.warning("⚠️ Shutdown method %d failed: %s", i, cmd_error)
 
-        ssh.close()
+        logger.error("❌ All shutdown methods failed")
+        return False, f"All shutdown methods failed ({last_error})"
 
-        if success:
-            logger.info("✅ Shutdown command sent successfully")
-            return True, "Shutdown initiated"
-        else:
-            logger.error("❌ All shutdown methods failed")
-            return False, "All shutdown methods failed"
-
+    except paramiko.AuthenticationException:
+        logger.error("❌ SSH authentication failed")
+        return False, "SSH authentication failed"
     except Exception as e:
         logger.error("❌ Shutdown execution failed: %s", e)
-        return False, f"Shutdown failed: {str(e)}"
+        return False, f"Shutdown failed: {e}"
+    finally:
+        ssh.close()
+
+
+async def shutdown_server():
+    """Run the blocking SSH shutdown in a worker thread so the bot stays responsive."""
+    return await asyncio.to_thread(execute_shutdown)
+
 
 async def scheduled_shutdown(bot: Bot, app):
     """Scheduled shutdown function - checks for active streams before shutting down"""
@@ -230,37 +249,22 @@ async def scheduled_shutdown(bot: Bot, app):
             message_text = f"⏸️ Auto-shutdown delayed at {melbourne_time.strftime('%H:%M')}\n{stream_status}\nWill check again in {AUTO_SHUTDOWN_RECHECK_MINUTES} minutes"
             await send_to_bot_topic(bot, message_text)
 
-            # Schedule a recheck
-            from apscheduler.triggers.date import DateTrigger
-            from datetime import timedelta
-
+            # Schedule a one-off recheck on the bot's scheduler (stored in bot_data at startup)
             recheck_time = datetime.now(MELBOURNE_TZ) + timedelta(minutes=AUTO_SHUTDOWN_RECHECK_MINUTES)
-            logger.info("📅 Scheduling recheck at %s", recheck_time.strftime('%Y-%m-%d %H:%M:%S %Z'))
-
-            # Access scheduler from app
-            if hasattr(app, 'job_queue') and app.job_queue:
-                # Use job_queue for one-time jobs
-                app.job_queue.run_once(
-                    lambda context: scheduled_shutdown(bot, app),
-                    when=AUTO_SHUTDOWN_RECHECK_MINUTES * 60,  # seconds
-                    name='auto_shutdown_recheck'
+            scheduler = app.bot_data.get("scheduler")
+            if scheduler:
+                scheduler.add_job(
+                    scheduled_shutdown,
+                    'date',
+                    run_date=recheck_time,
+                    args=[bot, app],
+                    id='auto_shutdown_recheck',
+                    replace_existing=True,
+                    misfire_grace_time=1800
                 )
-                logger.info("✅ Recheck scheduled via job_queue")
+                logger.info("📅 Shutdown recheck scheduled at %s", recheck_time.strftime('%Y-%m-%d %H:%M:%S %Z'))
             else:
-                # Fallback: use main scheduler if available
-                import sys
-                if 'main' in sys.modules:
-                    main_module = sys.modules['main']
-                    if hasattr(main_module, 'scheduler') and main_module.scheduler:
-                        scheduler = main_module.scheduler
-                        scheduler.add_job(
-                            scheduled_shutdown,
-                            DateTrigger(run_date=recheck_time),
-                            args=[bot, app],
-                            id=f'auto_shutdown_recheck_{recheck_time.timestamp()}',
-                            replace_existing=False
-                        )
-                        logger.info("✅ Recheck scheduled via main scheduler")
+                logger.error("❌ Scheduler not available - cannot schedule shutdown recheck")
 
             return
 
@@ -269,7 +273,7 @@ async def scheduled_shutdown(bot: Bot, app):
         logger.info("✅ Stream status: %s", stream_status)
 
         # Execute shutdown
-        success, shutdown_status = execute_shutdown()
+        success, shutdown_status = await shutdown_server()
 
         if success:
             message_text = f"🔌 Auto-shutdown at {melbourne_time.strftime('%H:%M')}\nNo active streams detected\nServer shutting down..."

@@ -10,6 +10,14 @@ import signal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+
+def _local_tz():
+    """Timezone from the TIMEZONE env var (same as config.py), falling back to Melbourne."""
+    try:
+        return ZoneInfo(os.getenv("TIMEZONE", "Australia/Melbourne"))
+    except Exception:
+        return ZoneInfo("Australia/Melbourne")
+
 def setup_logging():
     """Setup logging that clears the log file each session"""
     
@@ -18,6 +26,8 @@ def setup_logging():
         '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
     )
+    # Log timestamps in the configured timezone (the Docker container runs in UTC)
+    formatter.converter = lambda ts: datetime.fromtimestamp(ts, _local_tz()).timetuple()
     
     # Root logger configuration
     root_logger = logging.getLogger()
@@ -57,7 +67,7 @@ def setup_logging():
     logging.getLogger("apscheduler").setLevel(logging.INFO)  # Keep scheduler logs
     
     # Log startup message with session info
-    melbourne_time = datetime.now(ZoneInfo("Australia/Melbourne"))
+    melbourne_time = datetime.now(_local_tz())
     logging.info("=" * 60)
     logging.info("🤖 PLEX BOT SESSION START")
     logging.info("🕐 Session started: %s", melbourne_time.strftime('%Y-%m-%d %H:%M:%S %Z'))
@@ -72,7 +82,7 @@ def _setup_shutdown_handlers():
     """Setup handlers for clean shutdown logging"""
     
     def log_shutdown():
-        melbourne_time = datetime.now(ZoneInfo("Australia/Melbourne"))
+        melbourne_time = datetime.now(_local_tz())
         logging.info("=" * 60)
         logging.info("🛑 PLEX BOT SESSION END")
         logging.info("🕐 Session ended: %s", melbourne_time.strftime('%Y-%m-%d %H:%M:%S %Z'))

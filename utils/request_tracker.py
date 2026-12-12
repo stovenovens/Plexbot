@@ -5,6 +5,7 @@ Tracks movies/TV shows added to Radarr/Sonarr and notifies users when available
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -13,13 +14,43 @@ from telegram import Bot
 
 from config import (
     RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY,
-    GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS, OFF_USER_IDS
+    GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS, OFF_USER_IDS,
+    MELBOURNE_TZ
 )
 
 logger = logging.getLogger(__name__)
 
 # Hours before a pending request (no file, not in queue) is considered stalled
 STALL_HOURS = 4
+
+# Sonarr/Radarr paginate the queue (default 10 records); ask for everything
+QUEUE_PARAMS = {"pageSize": 1000}
+
+
+async def _service_reachable(base_url: str, api_key: str) -> bool:
+    """Return True if a Sonarr/Radarr instance answers its /ping endpoint."""
+    if not (base_url and api_key):
+        return False
+    try:
+        async with AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{base_url.rstrip('/')}/ping")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def user_mention_md(user_id: Optional[int], username: Optional[str]) -> str:
+    """
+    Build a MarkdownV2 mention that tags the user by ID.
+
+    Works whether or not the user has a Telegram @username, and escapes the
+    display name so characters like _ . - can't break message parsing.
+    """
+    from utils.helpers import escape_md
+    name = username if username and username != "Unknown" else "there"
+    if not user_id:
+        return escape_md(name)
+    return f"[{escape_md(name)}](tg://user?id={int(user_id)})"
 
 # Storage file for tracking requests
 REQUESTS_DB_FILE = Path(__file__).parent.parent / "data" / "requests.json"
@@ -48,14 +79,27 @@ class RequestTracker:
                 return {"requests": []}
         except Exception as e:
             logger.error("❌ Failed to load requests database: %s", e)
+            # Keep the unreadable file so the next save doesn't destroy it
+            try:
+                backup = REQUESTS_DB_FILE.with_name(
+                    f"requests.corrupt-{int(datetime.now().timestamp())}.json"
+                )
+                REQUESTS_DB_FILE.rename(backup)
+                logger.error("❌ Moved unreadable requests database to %s", backup)
+            except Exception:
+                pass
             return {"requests": []}
 
     def _save_requests(self):
-        """Save requests to JSON file"""
+        """Save requests to JSON file atomically (write temp file, then rename)"""
         try:
             self._ensure_data_dir()
-            with open(REQUESTS_DB_FILE, 'w') as f:
+            tmp_file = REQUESTS_DB_FILE.with_suffix(".json.tmp")
+            with open(tmp_file, 'w') as f:
                 json.dump(self.requests, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_file, REQUESTS_DB_FILE)
             logger.debug("💾 Saved requests database")
         except Exception as e:
             logger.error("❌ Failed to save requests database: %s", e)
@@ -155,7 +199,7 @@ class RequestTracker:
             return False
         try:
             release = datetime.strptime(release_date, "%Y-%m-%d").date()
-            return release > datetime.now().date()
+            return release > datetime.now(MELBOURNE_TZ).date()
         except (ValueError, TypeError):
             return False
 
@@ -238,6 +282,7 @@ class RequestTracker:
             headers = {"X-Api-Key": RADARR_API_KEY}
 
             async with AsyncClient(timeout=10.0) as client:
+                not_found = 0  # count of API versions that answered 404
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/movie/{radarr_id}"
@@ -260,7 +305,7 @@ class RequestTracker:
                             elif monitored:
                                 # Check queue to see if actively downloading
                                 queue_url = f"{base_url}/api/{api_version}/queue"
-                                queue_resp = await client.get(queue_url, headers=headers)
+                                queue_resp = await client.get(queue_url, headers=headers, params=QUEUE_PARAMS)
                                 if queue_resp.status_code == 200:
                                     queue = queue_resp.json()
                                     records = queue.get("records", [])
@@ -272,12 +317,15 @@ class RequestTracker:
                             else:
                                 return "failed", False
                         elif resp.status_code == 404:
+                            not_found += 1
                             continue
                     except Exception as e:
                         logger.debug("Radarr API %s check failed: %s", api_version, e)
                         continue
 
-                return "unknown", False
+                # "missing" only when every API version said 404 (media really gone);
+                # anything else (timeouts, 5xx, auth errors) is "unknown" and must not delete data
+                return ("missing" if not_found == 3 else "unknown"), False
 
         except Exception as e:
             logger.error("❌ Failed to check Radarr movie status: %s", e)
@@ -300,6 +348,7 @@ class RequestTracker:
             headers = {"X-Api-Key": SONARR_API_KEY}
 
             async with AsyncClient(timeout=10.0) as client:
+                not_found = 0  # count of API versions that answered 404
                 # Try v3 first, then v2, then v1
                 for api_version in ["v3", "v2", "v1"]:
                     url = f"{base_url}/api/{api_version}/series/{sonarr_id}"
@@ -321,7 +370,7 @@ class RequestTracker:
                             if monitored:
                                 # Check queue for active downloads
                                 queue_url = f"{base_url}/api/{api_version}/queue"
-                                queue_resp = await client.get(queue_url, headers=headers)
+                                queue_resp = await client.get(queue_url, headers=headers, params=QUEUE_PARAMS)
                                 if queue_resp.status_code == 200:
                                     queue = queue_resp.json()
                                     records = queue.get("records", [])
@@ -333,12 +382,15 @@ class RequestTracker:
                             else:
                                 return "failed", False
                         elif resp.status_code == 404:
+                            not_found += 1
                             continue
                     except Exception as e:
                         logger.debug("Sonarr API %s check failed: %s", api_version, e)
                         continue
 
-                return "unknown", False
+                # "missing" only when every API version said 404 (media really gone);
+                # anything else (timeouts, 5xx, auth errors) is "unknown" and must not delete data
+                return ("missing" if not_found == 3 else "unknown"), False
 
         except Exception as e:
             logger.error("❌ Failed to check Sonarr series status: %s", e)
@@ -360,7 +412,7 @@ class RequestTracker:
             async with AsyncClient(timeout=10.0) as client:
                 for api_version in ["v3", "v2", "v1"]:
                     try:
-                        resp = await client.get(f"{base_url}/api/{api_version}/queue", headers=headers)
+                        resp = await client.get(f"{base_url}/api/{api_version}/queue", headers=headers, params=QUEUE_PARAMS)
                         if resp.status_code == 200:
                             records = resp.json().get("records", [])
                             for record in records:
@@ -401,7 +453,7 @@ class RequestTracker:
             async with AsyncClient(timeout=10.0) as client:
                 for api_version in ["v3", "v2", "v1"]:
                     try:
-                        resp = await client.get(f"{base_url}/api/{api_version}/queue", headers=headers)
+                        resp = await client.get(f"{base_url}/api/{api_version}/queue", headers=headers, params=QUEUE_PARAMS)
                         if resp.status_code == 200:
                             records = resp.json().get("records", [])
                             for record in records:
@@ -426,47 +478,33 @@ class RequestTracker:
             logger.error("❌ Failed to check Sonarr queue failures: %s", e)
         return failed
 
-    async def _media_exists_in_radarr(self, radarr_id: int) -> bool:
-        """Quick existence check for a movie in Radarr. Returns False on 404."""
-        if not (RADARR_URL and RADARR_API_KEY):
-            return True
-        base_url = RADARR_URL.rstrip('/')
-        headers = {"X-Api-Key": RADARR_API_KEY}
-        try:
-            async with AsyncClient(timeout=10.0) as client:
-                for api_version in ["v3", "v2", "v1"]:
-                    try:
-                        resp = await client.get(f"{base_url}/api/{api_version}/movie/{radarr_id}", headers=headers)
-                        if resp.status_code == 200:
-                            return True
-                        elif resp.status_code == 404:
-                            continue
-                    except Exception:
-                        continue
-        except Exception:
-            pass
-        return False
+    async def _media_exists(self, base_url: str, api_key: str, resource: str, media_id: int) -> Optional[bool]:
+        """
+        Existence check for a movie/series in Radarr/Sonarr.
 
-    async def _media_exists_in_sonarr(self, sonarr_id: int) -> bool:
-        """Quick existence check for a series in Sonarr. Returns False on 404."""
-        if not (SONARR_URL and SONARR_API_KEY):
-            return True
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY}
+        Returns True if found, False only if every API version answered 404
+        (the media really was deleted), and None if we couldn't tell
+        (timeouts, server offline, 5xx, auth errors) - callers must not delete on None.
+        """
+        if not (base_url and api_key):
+            return None
+        base_url = base_url.rstrip('/')
+        headers = {"X-Api-Key": api_key}
+        not_found = 0
         try:
             async with AsyncClient(timeout=10.0) as client:
                 for api_version in ["v3", "v2", "v1"]:
                     try:
-                        resp = await client.get(f"{base_url}/api/{api_version}/series/{sonarr_id}", headers=headers)
+                        resp = await client.get(f"{base_url}/api/{api_version}/{resource}/{media_id}", headers=headers)
                         if resp.status_code == 200:
                             return True
-                        elif resp.status_code == 404:
-                            continue
+                        if resp.status_code == 404:
+                            not_found += 1
                     except Exception:
                         continue
         except Exception:
             pass
-        return False
+        return False if not_found == 3 else None
 
     async def cleanup_deleted_media(self):
         """
@@ -474,40 +512,43 @@ class RequestTracker:
         and purge old notified requests past the 30-day retention period.
 
         Pending requests are already cleaned up inside check_all_pending_requests
-        when they return 'unknown' status. This method covers notified entries.
+        when they return 'missing' status. This method covers notified entries.
+
+        Only runs against a service that is actually reachable, so the Plex
+        server being shut down never looks like "everything was deleted".
         """
         notified = [r for r in self.requests["requests"] if r.get("notified", False)]
-        if not notified:
-            self.remove_old_requests(days=30)
-            return
+        if notified:
+            radarr_up = await _service_reachable(RADARR_URL, RADARR_API_KEY)
+            sonarr_up = await _service_reachable(SONARR_URL, SONARR_API_KEY)
+            removed = 0
 
-        removed = 0
-        for request in notified:
-            try:
-                media_type = request["media_type"]
-                title = request["title"]
-                request_id = request["id"]
+            for request in notified:
+                try:
+                    media_type = request["media_type"]
+                    title = request["title"]
+                    request_id = request["id"]
 
-                if media_type == "movie":
-                    radarr_id = request.get("radarr_id")
-                    if radarr_id and not await self._media_exists_in_radarr(radarr_id):
-                        self.remove_request(request_id)
-                        removed += 1
-                        logger.info("🗑️ Removed notified request '%s' - deleted from Radarr", title)
+                    if media_type == "movie" and radarr_up and request.get("radarr_id"):
+                        exists = await self._media_exists(RADARR_URL, RADARR_API_KEY, "movie", request["radarr_id"])
+                        if exists is False:
+                            self.remove_request(request_id)
+                            removed += 1
+                            logger.info("🗑️ Removed notified request '%s' - deleted from Radarr", title)
 
-                elif media_type == "tv":
-                    sonarr_id = request.get("sonarr_id")
-                    if sonarr_id and not await self._media_exists_in_sonarr(sonarr_id):
-                        self.remove_request(request_id)
-                        removed += 1
-                        logger.info("🗑️ Removed notified request '%s' - deleted from Sonarr", title)
+                    elif media_type == "tv" and sonarr_up and request.get("sonarr_id"):
+                        exists = await self._media_exists(SONARR_URL, SONARR_API_KEY, "series", request["sonarr_id"])
+                        if exists is False:
+                            self.remove_request(request_id)
+                            removed += 1
+                            logger.info("🗑️ Removed notified request '%s' - deleted from Sonarr", title)
 
-            except Exception as e:
-                logger.error("❌ Error during cleanup check for '%s': %s", request.get("title"), e)
-                continue
+                except Exception as e:
+                    logger.error("❌ Error during cleanup check for '%s': %s", request.get("title"), e)
+                    continue
 
-        if removed > 0:
-            logger.info("🧹 Cleaned up %d notified requests for deleted media", removed)
+            if removed > 0:
+                logger.info("🧹 Cleaned up %d notified requests for deleted media", removed)
 
         # Also purge old completed entries
         self.remove_old_requests(days=30)
@@ -550,20 +591,17 @@ class RequestTracker:
             await self.cleanup_deleted_media()
             return
 
-        # Quick connectivity check before attempting full check
-        # This avoids spamming APIs when the server is offline
-        try:
-            if RADARR_URL or SONARR_URL:
-                test_url = (RADARR_URL or SONARR_URL).rstrip('/')
-                async with AsyncClient(timeout=5.0) as client:
-                    try:
-                        # Quick ping to see if services are reachable
-                        await client.get(f"{test_url}/ping", timeout=5.0)
-                    except Exception:
-                        logger.debug("⏸️ Radarr/Sonarr unreachable, skipping request check (server may be offline)")
-                        return
-        except Exception:
-            pass  # If we can't test connectivity, proceed anyway
+        # Check each service separately - if one is down (e.g. server shut down),
+        # skip its requests this cycle instead of treating them as deleted
+        radarr_up = await _service_reachable(RADARR_URL, RADARR_API_KEY)
+        sonarr_up = await _service_reachable(SONARR_URL, SONARR_API_KEY)
+        if not (radarr_up or sonarr_up):
+            logger.debug("⏸️ Radarr/Sonarr unreachable, skipping request check (server may be offline)")
+            return
+        pending_to_check = [
+            r for r in pending_to_check
+            if (r["media_type"] == "movie" and radarr_up) or (r["media_type"] == "tv" and sonarr_up)
+        ]
 
         logger.info("🔍 Checking %d pending requests", len(pending_to_check))
         notifications_sent = 0
@@ -588,10 +626,13 @@ class RequestTracker:
 
                     status, has_file = await self.check_radarr_movie_status(radarr_id)
 
-                    # If status is unknown, the movie was removed from Radarr - remove the request
-                    if status == "unknown":
+                    # Only remove when Radarr confirms it's gone (404); on errors, retry next cycle
+                    if status == "missing":
                         self.remove_request(request_id)
                         logger.info("🗑️ Auto-removed request '%s' - no longer in Radarr", title)
+                        continue
+                    if status == "unknown":
+                        logger.debug("⏸️ Couldn't check '%s' in Radarr this cycle, will retry", title)
                         continue
 
                     # Update status
@@ -601,12 +642,17 @@ class RequestTracker:
 
                     # Send notification if available
                     if has_file and status == "available":
+                        delivered = False
                         for subscriber in subscribers:
-                            await self.send_availability_notification(
+                            if await self.send_availability_notification(
                                 bot, subscriber["user_id"], subscriber["username"], title, media_type
-                            )
-                        self.update_request_status(request_id, status, notified=True)
-                        notifications_sent += 1
+                            ):
+                                delivered = True
+                        if delivered:
+                            self.update_request_status(request_id, status, notified=True)
+                            notifications_sent += 1
+                        else:
+                            logger.warning("⚠️ Availability notification for '%s' failed, will retry", title)
                     elif not request.get("failure_notified", False):
                         if radarr_id in radarr_failures:
                             logger.warning("⚠️ Download failure for '%s': %s", title, radarr_failures[radarr_id])
@@ -639,10 +685,13 @@ class RequestTracker:
 
                     status, has_episodes = await self.check_sonarr_series_status(sonarr_id)
 
-                    # If status is unknown, the series was removed from Sonarr - remove the request
-                    if status == "unknown":
+                    # Only remove when Sonarr confirms it's gone (404); on errors, retry next cycle
+                    if status == "missing":
                         self.remove_request(request_id)
                         logger.info("🗑️ Auto-removed request '%s' - no longer in Sonarr", title)
+                        continue
+                    if status == "unknown":
+                        logger.debug("⏸️ Couldn't check '%s' in Sonarr this cycle, will retry", title)
                         continue
 
                     # Update status
@@ -652,12 +701,17 @@ class RequestTracker:
 
                     # Send notification if available
                     if has_episodes and status == "available":
+                        delivered = False
                         for subscriber in subscribers:
-                            await self.send_availability_notification(
+                            if await self.send_availability_notification(
                                 bot, subscriber["user_id"], subscriber["username"], title, media_type
-                            )
-                        self.update_request_status(request_id, status, notified=True)
-                        notifications_sent += 1
+                            ):
+                                delivered = True
+                        if delivered:
+                            self.update_request_status(request_id, status, notified=True)
+                            notifications_sent += 1
+                        else:
+                            logger.warning("⚠️ Availability notification for '%s' failed, will retry", title)
                     elif not request.get("failure_notified", False):
                         if sonarr_id in sonarr_failures:
                             logger.warning("⚠️ Download failure for '%s': %s", title, sonarr_failures[sonarr_id])
@@ -699,8 +753,10 @@ class RequestTracker:
         await self.cleanup_deleted_media()
 
     async def send_availability_notification(self, bot: Bot, user_id: int,
-                                            username: str, title: str, media_type: str):
-        """Send notification to user that their requested content is available"""
+                                            username: str, title: str, media_type: str) -> bool:
+        """Send notification to user that their requested content is available.
+
+        Returns True if the message was delivered."""
         try:
             from utils.helpers import escape_md
 
@@ -719,16 +775,18 @@ class RequestTracker:
 
             await bot.send_message(
                 chat_id=GROUP_CHAT_ID,
-                text=f"@{username} {message}" if username != "Unknown" else message,
+                text=f"{user_mention_md(user_id, username)} {message}",
                 message_thread_id=BOT_TOPIC_ID,
                 parse_mode=ParseMode.MARKDOWN_V2,
                 disable_notification=SILENT_NOTIFICATIONS
             )
 
             logger.info("📬 Sent availability notification for '%s' to user %s", title, username)
+            return True
 
         except Exception as e:
             logger.error("❌ Failed to send availability notification: %s", e)
+            return False
 
     async def send_failure_notification(self, bot: Bot, user_id: int,
                                         username: str, title: str, media_type: str,
@@ -759,7 +817,7 @@ class RequestTracker:
                     f"{admin_mentions} has been notified and will look into it\\. 🔍"
                 )
 
-            mention = f"@{username} " if username and username != "Unknown" else ""
+            mention = f"{user_mention_md(user_id, username)} "
 
             await bot.send_message(
                 chat_id=GROUP_CHAT_ID,

@@ -8,12 +8,12 @@ from datetime import datetime
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from httpx import AsyncClient
+from httpx import AsyncClient, ConnectError, ConnectTimeout, TimeoutException, TransportError
 
 from config import (
     RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ, TMDB_BEARER_TOKEN
 )
-from utils.helpers import escape_md
+from utils.helpers import escape_md, answer_callback_once, forget_callback, edit_card
 from commands.request_commands import request_manager
 
 logger = logging.getLogger(__name__)
@@ -121,63 +121,110 @@ async def build_tv_success_message(show, title, sonarr_id, request_tracker):
         )
 
 
+def _search_id_from_callback(callback_data: str):
+    """
+    Pull the parent search session id out of a request button's callback data.
+
+    Formats:
+      movie_nav_/tv_nav_/add_movie_/add_tv_/sonarr_partial_{search_id}_{index}
+      cancel_search_{search_id}
+      select_season_{option}_{search_id}
+      select_root_/select_quality_{media_type}_{search_id}_{id}
+    Returns None for buttons that don't belong to a search session.
+    """
+    parts = callback_data.split("_")
+    if callback_data.startswith(("movie_nav_", "tv_nav_", "add_movie_", "add_tv_", "sonarr_partial_")):
+        return "_".join(parts[2:-1]) if len(parts) >= 4 else None
+    if callback_data.startswith("cancel_search_"):
+        return "_".join(parts[2:]) if len(parts) >= 3 else None
+    if callback_data.startswith("select_season_"):
+        return "_".join(parts[3:]) if len(parts) >= 4 else None
+    if callback_data.startswith(("select_root_", "select_quality_")):
+        return "_".join(parts[3:-1]) if len(parts) >= 5 else None
+    return None
+
+
+EXPIRED_SEARCH_TEXT = "⌛ This search has expired\. Please search again\."
+
+
 async def handle_request_callback(update, context: CallbackContext):
     """Handle all request-related callback queries"""
     query = update.callback_query
-    await query.answer()  # Acknowledge the callback
-    
     callback_data = query.data
     user_id = update.effective_user.id
-    
+
     logger.info("🔄 Request callback from user %s: %s", user_id, callback_data)
-    
+
     try:
-        # Parse callback data
-        if callback_data.startswith("movie_nav_"):
-            await handle_movie_navigation(query, callback_data)
-        elif callback_data.startswith("tv_nav_"):
-            await handle_tv_navigation(query, callback_data)
-        elif callback_data.startswith("add_movie_"):
-            await handle_add_movie(query, callback_data)
-        elif callback_data.startswith("add_tv_"):
-            await handle_add_tv(query, callback_data)
-        elif callback_data.startswith("cancel_search_"):
-            await handle_cancel_search(query, callback_data)
-        elif callback_data == "already_added":
-            already_text = "✅ This content is already in Radarr/Sonarr\\!\n\n_It may still be downloading or processing\\._"
-            if query.message.photo:
-                await query.edit_message_caption(caption=already_text, parse_mode=ParseMode.MARKDOWN_V2)
-            else:
-                await query.edit_message_text(already_text, parse_mode=ParseMode.MARKDOWN_V2)
-        elif callback_data.startswith("sonarr_partial_"):
-            await handle_sonarr_partial(query, callback_data)
-        elif callback_data == "already_on_plex":
-            plex_text = "✅ This content is already available on Plex\\!\n\n🍿 You can watch it right now\\!"
-            if query.message.photo:
-                await query.edit_message_caption(caption=plex_text, parse_mode=ParseMode.MARKDOWN_V2)
-            else:
-                await query.edit_message_text(plex_text, parse_mode=ParseMode.MARKDOWN_V2)
-        elif callback_data == "not_configured":
-            config_text = "❌ Radarr/Sonarr not configured\\. Contact admin\\."
-            if query.message.photo:
-                await query.edit_message_caption(caption=config_text, parse_mode=ParseMode.MARKDOWN_V2)
-            else:
-                await query.edit_message_text(config_text, parse_mode=ParseMode.MARKDOWN_V2)
-        elif callback_data.startswith("select_season_"):
-            await handle_season_selection(query, callback_data)
-        elif callback_data.startswith("select_root_"):
-            await handle_root_folder_selection(query, callback_data)
-        elif callback_data.startswith("select_quality_"):
-            await handle_quality_profile_selection(query, callback_data)
-        else:
-            logger.warning("⚠️ Unknown callback data: %s", callback_data)
-            
+        # Central session checks, done before any slow work so alerts show instantly
+        search_id = _search_id_from_callback(callback_data)
+        if search_id is not None and not callback_data.startswith("cancel_search_"):
+            search_data = request_manager.active_searches.get(search_id)
+            if not search_data:
+                # Session gone (expired, or the bot restarted) - say so and drop the dead buttons
+                await answer_callback_once(query, "This search has expired. Please search again.")
+                await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
+                return
+            if search_data.get("user_id") != user_id:
+                await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
+                return
+
+        await answer_callback_once(query)  # Acknowledge the press before slow work
+        await _dispatch_request_callback(query, callback_data)
+
     except Exception as e:
         logger.error("❌ Request callback handler error: %s", e)
         try:
-            await query.edit_message_text(f"❌ Error: {str(e)}")
-        except:
+            await edit_card(query, f"❌ Error: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)
+        except Exception:
             pass
+    finally:
+        await answer_callback_once(query)
+        forget_callback(query)
+
+
+async def _dispatch_request_callback(query, callback_data):
+    """Route a request button press to its handler."""
+    # Parse callback data
+    if callback_data.startswith("movie_nav_"):
+        await handle_movie_navigation(query, callback_data)
+    elif callback_data.startswith("tv_nav_"):
+        await handle_tv_navigation(query, callback_data)
+    elif callback_data.startswith("add_movie_"):
+        await handle_add_movie(query, callback_data)
+    elif callback_data.startswith("add_tv_"):
+        await handle_add_tv(query, callback_data)
+    elif callback_data.startswith("cancel_search_"):
+        await handle_cancel_search(query, callback_data)
+    elif callback_data == "already_added":
+        already_text = "✅ This content is already in Radarr/Sonarr\\!\n\n_It may still be downloading or processing\\._"
+        if query.message.photo:
+            await query.edit_message_caption(caption=already_text, parse_mode=ParseMode.MARKDOWN_V2)
+        else:
+            await query.edit_message_text(already_text, parse_mode=ParseMode.MARKDOWN_V2)
+    elif callback_data.startswith("sonarr_partial_"):
+        await handle_sonarr_partial(query, callback_data)
+    elif callback_data == "already_on_plex":
+        plex_text = "✅ This content is already available on Plex\\!\n\n🍿 You can watch it right now\\!"
+        if query.message.photo:
+            await query.edit_message_caption(caption=plex_text, parse_mode=ParseMode.MARKDOWN_V2)
+        else:
+            await query.edit_message_text(plex_text, parse_mode=ParseMode.MARKDOWN_V2)
+    elif callback_data == "not_configured":
+        config_text = "❌ Radarr/Sonarr not configured\\. Contact admin\\."
+        if query.message.photo:
+            await query.edit_message_caption(caption=config_text, parse_mode=ParseMode.MARKDOWN_V2)
+        else:
+            await query.edit_message_text(config_text, parse_mode=ParseMode.MARKDOWN_V2)
+    elif callback_data.startswith("select_season_"):
+        await handle_season_selection(query, callback_data)
+    elif callback_data.startswith("select_root_"):
+        await handle_root_folder_selection(query, callback_data)
+    elif callback_data.startswith("select_quality_"):
+        await handle_quality_profile_selection(query, callback_data)
+    else:
+        logger.warning("⚠️ Unknown callback data: %s", callback_data)
+
 
 async def handle_sonarr_partial(query, callback_data):
     """Handle partial Sonarr button — launch moreeps season UI directly for the show"""
@@ -355,7 +402,7 @@ async def handle_movie_navigation(query, callback_data):
     
     # Check user permission
     if search_data["user_id"] != query.from_user.id:
-        await query.answer("❌ This is not your search\\.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
     
     # Get movie result
@@ -459,7 +506,7 @@ async def handle_tv_navigation(query, callback_data):
     
     # Check user permission
     if search_data["user_id"] != query.from_user.id:
-        await query.answer("❌ This is not your search\\.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
     
     # Get TV show result
@@ -568,12 +615,12 @@ async def handle_add_movie(query, callback_data):
     # Get search data
     search_data = request_manager.active_searches.get(search_id)
     if not search_data:
-        await query.edit_message_text("❌ Search session expired\\. Please search again\\.")
+        await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
         return
 
     # Check user permission
     if search_data["user_id"] != query.from_user.id:
-        await query.answer("❌ This is not your search\\.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     movie = search_data["results"][index]
@@ -721,12 +768,12 @@ async def handle_add_tv(query, callback_data):
     # Get search data
     search_data = request_manager.active_searches.get(search_id)
     if not search_data:
-        await query.edit_message_text("❌ Search session expired\\. Please search again\\.")
+        await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
         return
 
     # Check user permission
     if search_data["user_id"] != query.from_user.id:
-        await query.answer("❌ This is not your search\\.", show_alert=True)
+        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
         return
 
     show = search_data["results"][index]
@@ -923,7 +970,7 @@ async def handle_season_selection(query, callback_data):
     # Get show data
     show_data = request_manager.active_searches.get(f"add_tv_{search_id}")
     if not show_data:
-        await query.edit_message_text("❌ Session expired\\. Please search again\\.", parse_mode=ParseMode.MARKDOWN_V2)
+        await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
         return
 
     # Store the selected monitor option
@@ -1022,7 +1069,7 @@ async def handle_root_folder_selection(query, callback_data):
     # Get media data
     media_data = request_manager.active_searches.get(f"add_{media_type}_{search_id}")
     if not media_data:
-        await query.edit_message_text("❌ Session expired\\. Please search again\\.")
+        await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
         return
     
     # Find selected root folder
@@ -1083,7 +1130,7 @@ async def handle_quality_profile_selection(query, callback_data):
     # Get media data
     media_data = request_manager.active_searches.get(f"add_{media_type}_{search_id}")
     if not media_data:
-        await query.edit_message_text("❌ Session expired\\. Please search again\\.")
+        await edit_card(query, EXPIRED_SEARCH_TEXT, parse_mode=ParseMode.MARKDOWN_V2)
         return
 
     # Find selected quality profile
@@ -1139,6 +1186,30 @@ async def handle_quality_profile_selection(query, callback_data):
     request_manager.active_searches.pop(search_id, None)
     request_manager.active_searches.pop(f"add_{media_type}_{search_id}", None)
 
+# Adding a title makes Radarr/Sonarr fetch metadata and start a search, which can
+# take well over httpx's default 5s. Too short a timeout made adds "fail" even
+# though they went through.
+ADD_TIMEOUT = 30.0
+OFFLINE_ERROR = "Couldn't reach the server. It may be offline - use /on to wake it, then try again."
+
+
+def _arr_error_message(resp) -> str:
+    """Turn a Radarr/Sonarr error response into a short human-readable reason."""
+    try:
+        data = resp.json()
+        if isinstance(data, list):
+            msgs = [d.get("errorMessage") for d in data if isinstance(d, dict) and d.get("errorMessage")]
+            if msgs:
+                return "; ".join(dict.fromkeys(msgs))[:300]
+        elif isinstance(data, dict):
+            msg = data.get("message") or data.get("errorMessage")
+            if msg:
+                return str(msg)[:300]
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
 async def add_movie_to_radarr(movie, root_folder, quality_profile, user_id=None, username=None):
     """Add movie to Radarr and track the request"""
     if not (RADARR_URL and RADARR_API_KEY):
@@ -1183,43 +1254,63 @@ async def add_movie_to_radarr(movie, root_folder, quality_profile, user_id=None,
         year = movie_data["year"]
         movie_data["titleSlug"] = f"{title.lower().replace(' ', '-')}-{year}".replace("'", "").replace(":", "")
 
-        async with AsyncClient() as client:
-            # Try v3 first, then v2, then v1
+        def track(radarr_id):
+            if user_id and username and radarr_id:
+                from utils.request_tracker import request_tracker
+                request_tracker.add_request(
+                    media_type="movie",
+                    title=title,
+                    year=year,
+                    user_id=user_id,
+                    username=username,
+                    tmdb_id=movie.get("id"),
+                    radarr_id=radarr_id,
+                    release_date=movie.get("release_date")
+                )
+
+        async def added_anyway():
+            """After a timeout, check whether Radarr actually added the movie."""
+            exists, existing = await request_manager.check_movie_exists_in_radarr(movie.get("id"))
+            return existing.get("id") if exists and existing else None
+
+        last_error = None
+        reached_server = False
+        async with AsyncClient(timeout=ADD_TIMEOUT) as client:
             for api_version in ["v3", "v2", "v1"]:
                 url = f"{base_url}/api/{api_version}/movie"
                 try:
                     resp = await client.post(url, headers=headers, json=movie_data)
-                    if resp.status_code in [200, 201]:
-                        result = resp.json()
-                        radarr_id = result.get("id")
-                        logger.info("✅ Movie added to Radarr using API %s: %s (ID: %s)", api_version, title, radarr_id)
-
-                        # Track the request if user info provided
-                        if user_id and username and radarr_id:
-                            from utils.request_tracker import request_tracker
-                            request_tracker.add_request(
-                                media_type="movie",
-                                title=title,
-                                year=year,
-                                user_id=user_id,
-                                username=username,
-                                tmdb_id=movie.get("id"),
-                                radarr_id=radarr_id,
-                                release_date=movie.get("release_date")
-                            )
-
+                except (TimeoutException, TransportError) as e:
+                    if isinstance(e, (ConnectError, ConnectTimeout)):
+                        logger.warning("⚠️ Couldn't connect to Radarr: %s", e)
+                        break  # server unreachable - nothing was added
+                    logger.warning("⚠️ Radarr add via API %s didn't respond (%s) - checking if it went through", api_version, type(e).__name__)
+                    radarr_id = await added_anyway()
+                    if radarr_id:
+                        logger.info("✅ Movie was added to Radarr despite the timeout: %s (ID: %s)", title, radarr_id)
+                        track(radarr_id)
                         return True, None, radarr_id
-                    elif resp.status_code == 404:
-                        continue
-                    else:
-                        error_text = resp.text if resp.text else f"HTTP {resp.status_code}"
-                        logger.error("❌ Radarr API %s returned %d: %s", api_version, resp.status_code, error_text)
-                        continue
-                except Exception as e:
-                    logger.debug("API %s failed: %s", api_version, e)
-                    continue
+                    reached_server = True
+                    last_error = ("Radarr took too long to respond. Please try again in a minute."
+                                  if isinstance(e, TimeoutException)
+                                  else f"Lost connection to Radarr: {type(e).__name__}")
+                    break  # a timeout/connection error won't be fixed by trying older API versions
 
-            return False, "Server is offline. Please use /on to wake it up, then try again.", None
+                reached_server = True
+                if resp.status_code in [200, 201]:
+                    radarr_id = resp.json().get("id")
+                    logger.info("✅ Movie added to Radarr using API %s: %s (ID: %s)", api_version, title, radarr_id)
+                    track(radarr_id)
+                    return True, None, radarr_id
+                if resp.status_code == 404:
+                    continue  # this API version doesn't exist - try the next one
+                last_error = _arr_error_message(resp)
+                logger.error("❌ Radarr API %s returned %d: %s", api_version, resp.status_code, resp.text)
+                break
+
+        if not reached_server:
+            return False, OFFLINE_ERROR, None
+        return False, last_error or "API not found - check the server URL in .env", None
 
     except Exception as e:
         logger.error("❌ Failed to add movie to Radarr: %s", e)
@@ -1276,44 +1367,64 @@ async def add_tv_to_sonarr(show, root_folder, quality_profile, user_id=None, use
             except:
                 pass
 
-        async with AsyncClient() as client:
-            # Try v3 first, then v2, then v1
+        def track(sonarr_id):
+            if user_id and username and sonarr_id:
+                from utils.request_tracker import request_tracker
+                request_tracker.add_request(
+                    media_type="tv",
+                    title=title,
+                    year=year,
+                    user_id=user_id,
+                    username=username,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
+                    sonarr_id=sonarr_id,
+                    release_date=show.get("first_air_date")
+                )
+
+        async def added_anyway():
+            """After a timeout, check whether Sonarr actually added the series."""
+            exists, existing = await request_manager.check_series_exists_in_sonarr(tvdb_id)
+            return existing.get("id") if exists and existing else None
+
+        last_error = None
+        reached_server = False
+        async with AsyncClient(timeout=ADD_TIMEOUT) as client:
             for api_version in ["v3", "v2", "v1"]:
                 url = f"{base_url}/api/{api_version}/series"
                 try:
                     resp = await client.post(url, headers=headers, json=series_data)
-                    if resp.status_code in [200, 201]:
-                        result = resp.json()
-                        sonarr_id = result.get("id")
-                        logger.info("✅ Series added to Sonarr using API %s: %s (ID: %s, monitor: %s)", api_version, title, sonarr_id, monitor_option)
-
-                        # Track the request if user info provided
-                        if user_id and username and sonarr_id:
-                            from utils.request_tracker import request_tracker
-                            request_tracker.add_request(
-                                media_type="tv",
-                                title=title,
-                                year=year,
-                                user_id=user_id,
-                                username=username,
-                                tmdb_id=tmdb_id,
-                                tvdb_id=tvdb_id,
-                                sonarr_id=sonarr_id,
-                                release_date=show.get("first_air_date")
-                            )
-
+                except (TimeoutException, TransportError) as e:
+                    if isinstance(e, (ConnectError, ConnectTimeout)):
+                        logger.warning("⚠️ Couldn't connect to Sonarr: %s", e)
+                        break  # server unreachable - nothing was added
+                    logger.warning("⚠️ Sonarr add via API %s didn't respond (%s) - checking if it went through", api_version, type(e).__name__)
+                    sonarr_id = await added_anyway()
+                    if sonarr_id:
+                        logger.info("✅ Series was added to Sonarr despite the timeout: %s (ID: %s)", title, sonarr_id)
+                        track(sonarr_id)
                         return True, None, sonarr_id
-                    elif resp.status_code == 404:
-                        continue
-                    else:
-                        error_text = resp.text if resp.text else f"HTTP {resp.status_code}"
-                        logger.error("❌ Sonarr API %s returned %d: %s", api_version, resp.status_code, error_text)
-                        continue
-                except Exception as e:
-                    logger.debug("API %s failed: %s", api_version, e)
-                    continue
+                    reached_server = True
+                    last_error = ("Sonarr took too long to respond. Please try again in a minute."
+                                  if isinstance(e, TimeoutException)
+                                  else f"Lost connection to Sonarr: {type(e).__name__}")
+                    break  # a timeout/connection error won't be fixed by trying older API versions
 
-            return False, "Server is offline. Please use /on to wake it up, then try again.", None
+                reached_server = True
+                if resp.status_code in [200, 201]:
+                    sonarr_id = resp.json().get("id")
+                    logger.info("✅ Series added to Sonarr using API %s: %s (ID: %s, monitor: %s)", api_version, title, sonarr_id, monitor_option)
+                    track(sonarr_id)
+                    return True, None, sonarr_id
+                if resp.status_code == 404:
+                    continue  # this API version doesn't exist - try the next one
+                last_error = _arr_error_message(resp)
+                logger.error("❌ Sonarr API %s returned %d: %s", api_version, resp.status_code, resp.text)
+                break
+
+        if not reached_server:
+            return False, OFFLINE_ERROR, None
+        return False, last_error or "API not found - check the server URL in .env", None
 
     except Exception as e:
         logger.error("❌ Failed to add series to Sonarr: %s", e)

@@ -5,6 +5,7 @@ Updated for Ubuntu 24.04 compatibility
 """
 
 import logging
+from datetime import datetime
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from wakeonlan import send_magic_packet
@@ -13,8 +14,10 @@ from httpx import AsyncClient
 
 from config import (
     OFF_USER_IDS, PLEX_MAC, PLEX_BROADCAST_IP,
-    PLEX_PUBLIC_IP, PLEX_EXTERNAL_PORT
+    PLEX_PUBLIC_IP, PLEX_EXTERNAL_PORT,
+    RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ
 )
+from utils.disk_space import fetch_disk_space, format_drive, get_last_reading
 from utils.helpers import send_command_response, escape_md
 from utils.server_status import check_server_status, shutdown_server
 
@@ -136,3 +139,39 @@ async def remote_check_command(update, context: CallbackContext):
     except Exception as e:
         logger.error("❌ Remote check failed: %s", e)
         await send_command_response(update, context, f"❌ Remote check failed: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)
+
+
+async def disk_command(update, context: CallbackContext):
+    """Show free space on the media drives, or the last reading if the server is off"""
+    if not ((RADARR_URL and RADARR_API_KEY) or (SONARR_URL and SONARR_API_KEY)):
+        await send_command_response(update, context, "❌ Radarr/Sonarr not configured\\.", parse_mode=ParseMode.MARKDOWN_V2)
+        return
+
+    try:
+        drives, failed = await fetch_disk_space()
+        note = ""
+        if drives:
+            if failed:
+                note = f"_Couldn't reach {escape_md(' or '.join(failed))}, so some drives may be missing\\._"
+        else:
+            reading = get_last_reading()
+            if not reading:
+                await send_command_response(
+                    update, context,
+                    "❌ Couldn't reach Radarr/Sonarr, and there's no earlier reading to show\\.\n\n"
+                    "If the server is off, use `/on` to wake it, then try again\\.",
+                    parse_mode=ParseMode.MARKDOWN_V2
+                )
+                return
+            drives = reading["drives"]
+            taken = datetime.fromisoformat(reading["time"]).astimezone(MELBOURNE_TZ)
+            note = f"_Couldn't get a live reading, the server may be off\\. Last checked {escape_md(taken.strftime('%a %d %b, %H:%M'))}\\._"
+
+        msg = "💾 *Disk Space*\n\n" + "\n\n".join(format_drive(d) for d in drives)
+        if note:
+            msg += f"\n\n{note}"
+        await send_command_response(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2)
+
+    except Exception as e:
+        logger.error("❌ Disk command failed: %s", e)
+        await send_command_response(update, context, f"❌ Disk check failed: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)

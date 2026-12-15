@@ -5,7 +5,7 @@ Comprehensive Plex media server automation bot with request system
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, filters
@@ -17,7 +17,7 @@ from config import *
 from utils.logging_setup import setup_logging
 from utils.server_status import scheduled_wake, scheduled_shutdown
 from commands.media_commands import nowplaying_command, upcoming_command, hot_command, stats_command, queue_command, search_plex_command
-from commands.server_commands import on_command, off_command, check_status_command, remote_check_command
+from commands.server_commands import on_command, off_command, check_status_command, remote_check_command, disk_command
 from commands.admin_commands import (
     debug_command, logs_command, testwake_command, info_command, welcome_command,
     requests_admin_command, clearrequest_command, clearrequests_command,
@@ -108,6 +108,23 @@ async def on_startup(app):
     )
     logger.info("🧹 Stale search session cleanup enabled - running every 10 minutes (TTL: 30 min)")
 
+    # Check disk space hourly (and shortly after startup), alerting admins when a drive is low
+    if DISK_ALERT_GB > 0:
+        from utils.disk_space import check_disk_space
+        scheduler.add_job(
+            check_disk_space,
+            'interval',
+            minutes=60,
+            args=[app.bot],
+            id='check_disk_space',
+            next_run_time=datetime.now(MELBOURNE_TZ) + timedelta(minutes=2),
+            misfire_grace_time=300,
+            coalesce=True
+        )
+        logger.info("💾 Disk space alerts enabled - checking hourly (below %g GB)", DISK_ALERT_GB)
+    else:
+        logger.info("⏸️ Disk space alerts disabled")
+
     scheduler.start()
     logger.info("📅 Scheduler started with %d jobs", len(scheduler.get_jobs()))
     logger.info("⏰ Jobs configured with 30-minute grace period for missed executions")
@@ -186,6 +203,7 @@ def main():
     app.add_handler(CommandHandler("off", off_command, filters=topic_filter))
     app.add_handler(CommandHandler("status", check_status_command, filters=topic_filter))
     app.add_handler(CommandHandler("remotecheck", remote_check_command, filters=topic_filter))
+    app.add_handler(CommandHandler("disk", disk_command, filters=topic_filter))
 
     # Media commands
     app.add_handler(CommandHandler("nowplaying", nowplaying_command, filters=topic_filter))

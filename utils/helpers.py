@@ -106,7 +106,7 @@ async def send_command_response(update, context: CallbackContext, message: str, 
             logger.error("❌ Failed to send response even as fallback: %s", fallback_error)
 
 async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None):
-    """Send a message to the dedicated bot topic"""
+    """Send a message to the dedicated bot topic. Returns True if it was delivered."""
     # Use config setting if not explicitly specified
     if silent is None:
         silent = SILENT_NOTIFICATIONS
@@ -120,6 +120,7 @@ async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None
             disable_notification=silent  # Make notifications silent
         )
         logger.info("✅ Message sent to bot topic successfully (silent: %s)", silent)
+        return True
     except Exception as e:
         logger.error("❌ Failed to send message to bot topic: %s", e)
         # Fallback: send to main group without topic
@@ -131,8 +132,10 @@ async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None
                 disable_notification=silent  # Make notifications silent
             )
             logger.info("✅ Message sent to main group as fallback (silent: %s)", silent)
+            return True
         except Exception as fallback_error:
             logger.error("❌ Failed to send message even as fallback: %s", fallback_error)
+            return False
 
 # --- Callback query helpers ---
 # Telegram only accepts one answer per button press. Handlers answer through

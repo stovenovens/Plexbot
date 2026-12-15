@@ -60,8 +60,21 @@ async def on_startup(app):
         coalesce=True  # If multiple missed, only run once
     )
 
-    # Add auto-shutdown job if enabled
-    if AUTO_SHUTDOWN_ENABLED:
+    # Smart shutdown replaces the fixed-time one: it covers the same time of night,
+    # and waits for downloads as well as streams
+    if IDLE_SHUTDOWN_MINUTES > 0:
+        from utils.idle_shutdown import check_idle_shutdown, CHECK_INTERVAL_MINUTES
+        scheduler.add_job(
+            check_idle_shutdown,
+            'interval',
+            minutes=CHECK_INTERVAL_MINUTES,
+            args=[app.bot],
+            id='idle_shutdown',
+            misfire_grace_time=120,
+            coalesce=True
+        )
+        logger.info("🌙 Smart shutdown enabled - after %d idle minutes, outside scheduled hours", IDLE_SHUTDOWN_MINUTES)
+    elif AUTO_SHUTDOWN_ENABLED:
         scheduler.add_job(
             scheduled_shutdown,
             CronTrigger(hour=AUTO_SHUTDOWN_HOUR, minute=AUTO_SHUTDOWN_MINUTE, timezone=MELBOURNE_TZ),
@@ -141,6 +154,12 @@ async def on_startup(app):
     logger.info("🚀 Bot startup complete at %s", datetime.now(MELBOURNE_TZ).strftime('%Y-%m-%d %H:%M:%S %Z'))
 
 
+async def record_activity(update, context):
+    """Someone is using the bot, so don't let smart shutdown turn the server off under them"""
+    from utils.idle_shutdown import note_activity
+    note_activity()
+
+
 async def error_handler(update, context):
     """Global error handler for the bot - handles transient network errors gracefully"""
     error = context.error
@@ -196,6 +215,10 @@ def main():
 
     # Combine filters: must be in correct chat AND (optionally) in bot topic
     topic_filter = bot_topic_filter & BotTopicFilter()
+
+    # Runs before (and as well as) the real handlers below
+    app.add_handler(MessageHandler(filters.COMMAND & topic_filter, record_activity), group=-1)
+    app.add_handler(CallbackQueryHandler(record_activity), group=-1)
 
     # Register command handlers - all restricted to bot topic
     # Server commands

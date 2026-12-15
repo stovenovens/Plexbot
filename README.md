@@ -170,7 +170,8 @@ The Docker setup uses `network_mode: host` so that Wake-on-LAN broadcast packets
 ### Schedule Settings
 - `WEEKDAY_WAKE_HOUR`, `WEEKDAY_WAKE_MINUTE` - Auto-wake time on weekdays (default: 17:30)
 - `WEEKEND_WAKE_HOUR`, `WEEKEND_WAKE_MINUTE` - Auto-wake time on weekends (default: 18:00)
-- `AUTO_SHUTDOWN_ENABLED` - Enable automatic shutdown (default: false)
+- `IDLE_SHUTDOWN_MINUTES` - Smart shutdown after this many idle minutes (default: `0`, disabled). Replaces the fixed-time shutdown
+- `AUTO_SHUTDOWN_ENABLED` - Enable fixed-time automatic shutdown (default: false)
 - `AUTO_SHUTDOWN_HOUR`, `AUTO_SHUTDOWN_MINUTE` - Shutdown time (default: 1:00 AM)
 - `AUTO_SHUTDOWN_RECHECK_MINUTES` - Minutes to wait before rechecking for active streams (default: 30)
 
@@ -187,6 +188,12 @@ See `.env.example` for all available configuration options.
 - **Auto-wake weekends:** 6:00 PM (configurable)
 - **Smart server detection** - Skips wake if already online
 - **30-minute grace period** - For missed schedules
+
+### Smart Shutdown (Optional)
+- **Turns off when idle** - Set `IDLE_SHUTDOWN_MINUTES` to shut down after that long with no streams, no Radarr/Sonarr downloads and no bot commands
+- **Respects your schedule** - Always stays on from a scheduled wake until the `AUTO_SHUTDOWN_HOUR`/`AUTO_SHUTDOWN_MINUTE` time (default: 1:00 AM)
+- **Safe by default** - Stays on if Tautulli, Radarr or Sonarr can't be read
+- **Note** - Other uses of the server, such as backups or downloads added by hand, aren't detected
 
 ### Auto-Shutdown (Optional)
 - **Smart shutdown at 1:00 AM** (configurable, disabled by default)
@@ -277,6 +284,8 @@ Plexbot/
 │   ├── server_status.py             # Server monitoring and wake functions
 │   ├── request_tracker.py           # Request persistence and status tracking
 │   ├── disk_space.py                # Disk space readings and low-space alerts
+│   ├── idle_shutdown.py             # Smart shutdown when the server is idle
+│   ├── schedule.py                  # Scheduled on/off hours
 │   └── recently_added.py            # Plex content notification system
 └── data/
     ├── requests.json                # Request tracking database
@@ -305,6 +314,9 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.6 - Smart Shutdown
+- **Smart shutdown** - Optionally turns the server off after a period with no streams, downloads or bot use, outside its scheduled hours
 
 ### v2.5 - Disk Space
 - **`/disk` command** - Shows free space on each drive Radarr/Sonarr can see, including the last reading while the server is off

@@ -16,7 +16,7 @@ from config import (
     OFF_USER_IDS, MELBOURNE_TZ, GROUP_CHAT_ID, BOT_TOPIC_ID,
     WEEKDAY_WAKE_HOUR, WEEKDAY_WAKE_MINUTE, WEEKEND_WAKE_HOUR, WEEKEND_WAKE_MINUTE,
     PLEX_MAC, PLEX_BROADCAST_IP, TAUTILLI_URL, SONARR_URL, RADARR_URL,
-    TMDB_BEARER_TOKEN
+    TMDB_BEARER_TOKEN, IDLE_SHUTDOWN_MINUTES
 )
 from utils.helpers import send_command_response, send_to_bot_topic, escape_md
 from utils.server_status import scheduled_wake
@@ -252,6 +252,8 @@ async def info_command(update, context: CallbackContext):
         msg += "*Automated Features:*\n"
         msg += f"\\- Auto\\-wake weekdays: {WEEKDAY_WAKE_HOUR:02d}:{WEEKDAY_WAKE_MINUTE:02d}\n"
         msg += f"\\- Auto\\-wake weekends: {WEEKEND_WAKE_HOUR:02d}:{WEEKEND_WAKE_MINUTE:02d}\n"
+        if IDLE_SHUTDOWN_MINUTES > 0:
+            msg += f"\\- Smart shutdown after {IDLE_SHUTDOWN_MINUTES} idle minutes, outside scheduled hours\n"
         msg += "\\- Smart server detection \\(skips wake if already online\\)\n"
         msg += "\\- 30\\-minute grace period for missed schedules\n"
         msg += "\\- New content notifications \\(checks every 5 mins\\)\n"

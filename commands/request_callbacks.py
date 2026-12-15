@@ -637,7 +637,7 @@ async def handle_add_movie(query, callback_data):
     username = query.from_user.username or query.from_user.first_name
 
     # Check if already on Plex before adding
-    on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie")
+    on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie", tmdb_id=tmdb_id)
     if on_plex is None:
         text, keyboard, _ = request_manager.build_offline_card(search_id, index)
         await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
@@ -816,7 +816,8 @@ async def handle_add_tv(query, callback_data):
     username = query.from_user.username or query.from_user.first_name
 
     # Check if already on Plex before adding
-    on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show")
+    tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id) if tmdb_id else None
+    on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show", tmdb_id=tmdb_id, tvdb_id=tvdb_id)
     if on_plex is None:
         text, keyboard, _ = request_manager.build_offline_card(search_id, index)
         await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
@@ -831,19 +832,17 @@ async def handle_add_tv(query, callback_data):
         return
 
     # Check if already in Sonarr
-    if tmdb_id:
-        tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id)
-        if tvdb_id:
-            in_sonarr, _ = await request_manager.check_series_exists_in_sonarr(tvdb_id)
-            if in_sonarr:
-                msg = (f"✅ *{escape_md(name)}* is already in Sonarr\\!\n\n"
-                       f"_It may still be downloading or processing\\._")
-                if query.message.photo:
-                    await query.edit_message_caption(caption=msg, parse_mode=ParseMode.MARKDOWN_V2)
-                else:
-                    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
-                request_manager.active_searches.pop(search_id, None)
-                return
+    if tvdb_id:
+        in_sonarr, _ = await request_manager.check_series_exists_in_sonarr(tvdb_id)
+        if in_sonarr:
+            msg = (f"✅ *{escape_md(name)}* is already in Sonarr\\!\n\n"
+                   f"_It may still be downloading or processing\\._")
+            if query.message.photo:
+                await query.edit_message_caption(caption=msg, parse_mode=ParseMode.MARKDOWN_V2)
+            else:
+                await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
+            request_manager.active_searches.pop(search_id, None)
+            return
 
     # Check for duplicate request
     existing_request = request_tracker.find_existing_request("tv", tmdb_id)

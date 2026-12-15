@@ -221,10 +221,10 @@ See `.env.example` for all available configuration options.
 - **30-minute grace period** - For missed schedules
 
 ### Smart Shutdown (Optional)
-- **Turns off when idle** - Set `IDLE_SHUTDOWN_MINUTES` to shut down after that long with no streams, no Radarr/Sonarr downloads and no bot commands
+- **Turns off when idle** - Set `IDLE_SHUTDOWN_MINUTES` to shut down after that long with no streams and no bot commands. Downloads don't keep it on
 - **Respects your schedule** - Always stays on from a scheduled wake until the `AUTO_SHUTDOWN_HOUR`/`AUTO_SHUTDOWN_MINUTE` time (default: 1:00 AM)
-- **Safe by default** - Stays on if Tautulli, Radarr or Sonarr can't be read
-- **Note** - Other uses of the server, such as backups or downloads added by hand, aren't detected
+- **Safe by default** - Stays on if Tautulli can't be read
+- **Note** - Other uses of the server, such as backups, aren't detected
 
 ### Auto-Shutdown (Optional)
 - **Smart shutdown at 1:00 AM** (configurable, disabled by default)
@@ -366,7 +366,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - **Fixed folder and quality pickers** - They failed on results with a poster
 
 ### v2.6 - Smart Shutdown
-- **Smart shutdown** - Optionally turns the server off after a period with no streams, downloads or bot use, outside its scheduled hours
+- **Smart shutdown** - Optionally turns the server off after a period with no streams or bot use, outside its scheduled hours
 
 ### v2.5 - Disk Space
 - **`/disk` command** - Shows free space on each drive Radarr/Sonarr can see, including the last reading while the server is off

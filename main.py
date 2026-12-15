@@ -61,7 +61,7 @@ async def on_startup(app):
     )
 
     # Smart shutdown replaces the fixed-time one: it covers the same time of night,
-    # and waits for downloads as well as streams
+    # and waits until nobody has been streaming for a while
     if IDLE_SHUTDOWN_MINUTES > 0:
         from utils.idle_shutdown import check_idle_shutdown, CHECK_INTERVAL_MINUTES
         scheduler.add_job(

@@ -138,6 +138,8 @@ docker compose restart
 docker compose pull && docker compose up -d
 ```
 
+Today's log is `logs/bot.log`. Previous days are kept for 30 days as `logs/bot-YYYY-MM-DD.log`.
+
 ### Data Persistence
 
 Request tracking data is stored in the `data/` directory, which is mounted as a volume. Your data persists across container restarts and updates.

@@ -218,7 +218,8 @@ async def info_command(update, context: CallbackContext):
         msg += "\\- `/off` \\- Shutdown server \\(authorized users\\)\n"
         msg += "\\- `/status` \\- Check server status\n"
         msg += "\\- `/remotecheck` \\- Check if outside users can connect\n"
-        msg += "\\- `/disk` \\- Show free storage space\n\n"
+        msg += "\\- `/disk` \\- Show free storage space\n"
+        msg += "\\- `/updates` \\- Show the last daily updates \\(authorized users\\)\n\n"
         
         msg += "*Media Commands:*\n"
         msg += "\\- `/nowplaying` or `/np` \\- Current streams\n"

@@ -35,7 +35,9 @@ Thumbs.db
 
 # Service files
 *.service
+!scripts/auto-update/*.service
 
 # Bot runtime state
 data/disk_space.json
+data/update_reports.json
 data/saved_requests.json

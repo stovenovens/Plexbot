@@ -1,0 +1,185 @@
+"""
+Daily update reports
+Reads what scripts/auto-update did on this machine and on the Plex server, and tells admins
+"""
+
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List
+
+import paramiko
+from telegram import Bot
+
+from config import PLEX_SERVER_IP, PLEX_SSH_USER, PLEX_SSH_PASSWORD, MELBOURNE_TZ
+from utils.helpers import escape_md, send_admin_alert
+
+logger = logging.getLogger(__name__)
+
+# Where auto-update leaves its report. docker-compose.yml shares this folder with the bot.
+REPORT_FILE = "/var/lib/auto-update/report.json"
+MAX_REPORT_BYTES = 64 * 1024
+
+# Last report from each machine (shown while it's off) and what admins were already told
+STATE_FILE = Path(__file__).parent.parent / "data" / "update_reports.json"
+
+CHECK_INTERVAL_MINUTES = 10
+
+# A machine that hasn't reported for this long is flagged in /updates
+STALE_DAYS = 3
+
+# Cut off longer lists, to keep two machines' reports within Telegram's 4096 character limit
+MAX_LIST_LENGTH = 500
+
+
+def load_state() -> Dict:
+    """{host: {"report": {...}, "seen": report time, "problems": problems last told}}"""
+    try:
+        if STATE_FILE.exists():
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(state, dict):
+                return state
+    except Exception as e:
+        logger.error("❌ Failed to load update reports: %s", e)
+    return {}
+
+
+def _save_state(state: Dict):
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = STATE_FILE.with_suffix(".json.tmp")
+        tmp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp_file, STATE_FILE)
+    except Exception as e:
+        logger.error("❌ Failed to save update reports: %s", e)
+
+
+def parse_report(raw: bytes) -> Dict:
+    """Check a report has the expected shape, so formatting it can't fail later"""
+    data = json.loads(raw)
+    datetime.fromisoformat(data["time"])
+    return {
+        "host": str(data["host"]),
+        "time": data["time"],
+        "packages": int(data["packages"]),
+        "updated": [str(x) for x in data["updated"]],
+        "skipped": [str(x) for x in data["skipped"]],
+        "problems": [str(x) for x in data["problems"]],
+        "reboot_needed": bool(data["reboot_needed"]),
+    }
+
+
+def _read_local() -> bytes:
+    with open(REPORT_FILE, "rb") as f:
+        return f.read(MAX_REPORT_BYTES)
+
+
+def _read_server() -> bytes:
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        ssh.connect(PLEX_SERVER_IP, username=PLEX_SSH_USER, password=PLEX_SSH_PASSWORD, timeout=10)
+        with ssh.open_sftp() as sftp:
+            sftp.get_channel().settimeout(10)
+            with sftp.open(REPORT_FILE, "rb") as f:
+                return f.read(MAX_REPORT_BYTES)
+    finally:
+        ssh.close()
+
+
+async def refresh_reports() -> Dict:
+    """Read both machines' reports and return the state. Keeps the last report of one that's off."""
+    sources = [("this machine", _read_local)]
+    if PLEX_SERVER_IP and PLEX_SSH_USER:
+        sources.append(("the Plex server", _read_server))
+
+    reports = []
+    for name, read in sources:
+        try:
+            reports.append(parse_report(await asyncio.to_thread(read)))
+        except FileNotFoundError:
+            logger.debug("No update report on %s", name)
+        except (OSError, paramiko.SSHException) as e:
+            # Usually just means the server is off
+            logger.info("💤 Couldn't read the update report from %s: %s", name, e or type(e).__name__)
+        except Exception as e:
+            logger.warning("⚠️ Bad update report on %s: %r", name, e)
+
+    state = load_state()
+    for report in reports:
+        state.setdefault(report["host"], {})["report"] = report
+    if reports:
+        _save_state(state)
+    return state
+
+
+def _join(items: List[str], separator: str) -> str:
+    text = separator.join(items)
+    return escape_md(text if len(text) <= MAX_LIST_LENGTH else text[:MAX_LIST_LENGTH] + "…")
+
+
+def _details(report: Dict) -> List[str]:
+    """MarkdownV2 lines for what a run changed and what went wrong"""
+    lines = []
+    if report["updated"]:
+        lines.append(f"🐳 Containers: {_join(report['updated'], ', ')}")
+    if report["packages"]:
+        lines.append(f"📦 System packages: {report['packages']}")
+    if report["problems"]:
+        lines.append(f"⚠️ {_join(report['problems'], '; ')}")
+    if report["reboot_needed"]:
+        lines.append("♻️ Needs a restart to finish")
+    return lines
+
+
+def format_report(report: Dict, now: datetime) -> str:
+    """One machine's section of /updates, in MarkdownV2"""
+    when = datetime.fromisoformat(report["time"]).astimezone(MELBOURNE_TZ)
+    days = (now - when).days
+    icon = "❌" if report["problems"] else "⏳" if days >= STALE_DAYS else "✅"
+    lines = [f"{icon} *{escape_md(report['host'])}*", f"Last ran {escape_md(when.strftime('%a %d %b, %H:%M'))}"]
+    if days >= STALE_DAYS:
+        lines[-1] += f", {days} days ago"
+    if not (report["updated"] or report["packages"] or report["problems"]):
+        lines.append("Everything was already up to date")
+    lines += _details(report)
+    if report["skipped"]:
+        lines.append(f"⏭️ Not covered: {_join(report['skipped'], '; ')}")
+    return "\n".join(lines)
+
+
+async def check_update_reports(bot: Bot):
+    """
+    Scheduled check. Tells admins about each run that changed something, and about
+    a problem once when it starts and once when it's fixed, not at every hourly retry.
+    """
+    for host, entry in (await refresh_reports()).items():
+        report = entry["report"]
+        if entry.get("seen") == report["time"]:
+            continue
+
+        told = entry.get("problems", [])
+        new_problem = bool(report["problems"]) and report["problems"] != told
+        fixed = bool(told) and not report["problems"]
+        if new_problem or fixed or report["updated"] or report["packages"]:
+            name = escape_md(host)
+            if report["problems"]:
+                title = f"❌ *Update problem on {name}*"
+            elif fixed:
+                title = f"✅ *Updates working again on {name}*"
+            else:
+                title = f"🔄 *Updated {name}*"
+            lines = [title] + _details(report)
+            if report["problems"]:
+                lines.append("It will try again within the hour\\.")
+            if not await send_admin_alert(bot, "\n".join(lines), silent=not new_problem):
+                logger.error("❌ Update message couldn't be delivered, will retry next check")
+                continue
+
+        # Re-read: /updates may have saved a newer report while the message was sending
+        state = load_state()
+        state.setdefault(host, {"report": report}).update(seen=report["time"], problems=report["problems"])
+        _save_state(state)

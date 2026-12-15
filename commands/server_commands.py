@@ -20,6 +20,7 @@ from config import (
 from utils.disk_space import fetch_disk_space, format_drive, get_last_reading
 from utils.helpers import send_command_response, escape_md
 from utils.server_status import check_server_status, shutdown_server
+from utils.update_reports import format_report, refresh_reports
 
 logger = logging.getLogger(__name__)
 
@@ -175,3 +176,23 @@ async def disk_command(update, context: CallbackContext):
     except Exception as e:
         logger.error("❌ Disk command failed: %s", e)
         await send_command_response(update, context, f"❌ Disk check failed: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)
+
+
+async def updates_command(update, context: CallbackContext):
+    """Show what the last daily update did on each machine (authorized users only)"""
+    if update.effective_user.id not in OFF_USER_IDS:
+        return await send_command_response(update, context, "❌ Not authorized.")
+
+    try:
+        state = await refresh_reports()
+        if not state:
+            msg = "🔄 No update reports yet\\. They need the latest `scripts/auto-update` on each machine\\."
+        else:
+            now = datetime.now(MELBOURNE_TZ)
+            sections = [format_report(entry["report"], now) for _, entry in sorted(state.items())]
+            msg = "🔄 *Daily Updates*\n\n" + "\n\n".join(sections)
+        await send_command_response(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2)
+
+    except Exception as e:
+        logger.error("❌ Updates command failed: %s", e)
+        await send_command_response(update, context, f"❌ Updates check failed: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)

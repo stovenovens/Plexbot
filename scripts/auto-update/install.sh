@@ -1,0 +1,63 @@
+#!/bin/bash
+# Install or upgrade auto-update on this machine. Run with sudo.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run this with sudo: sudo bash install.sh" >&2
+    exit 1
+fi
+if ! command -v apt-get >/dev/null || ! command -v python3 >/dev/null; then
+    echo "This needs apt and python3" >&2
+    exit 1
+fi
+
+CONF=/etc/auto-update.conf
+if [ ! -f "$CONF" ]; then
+    echo "Updates can wait while someone is watching Plex. That needs Tautulli."
+    echo "Leave the address empty to skip this, for example on the Raspberry Pi."
+    read -rp "Tautulli address (e.g. http://localhost:8181): " url
+    key=""
+    if [ -n "$url" ]; then
+        read -rsp "Tautulli API key (hidden as you type): " key
+        echo
+    fi
+    read -rp "Restart this machine by itself when an update needs it? [y/N] " answer
+    reboot=no
+    case "$answer" in [Yy]*) reboot=yes ;; esac
+
+    # Holds an API key, so only root may read it
+    (umask 077; cat > "$CONF" <<CONFIG
+# Don't update before this hour (0-23)
+EARLIEST_HOUR=4
+# Wait while anyone is streaming. Leave empty to skip the check
+TAUTULLI_URL=$url
+TAUTULLI_API_KEY=$key
+# Restart when an update needs it: yes or no
+AUTO_REBOOT=$reboot
+CONFIG
+    )
+fi
+
+# Plexbot reads the report in here
+install -d -m 755 /var/lib/auto-update
+install -m 755 auto_update.py /usr/local/sbin/auto-update
+install -m 644 auto-update.service auto-update.timer /etc/systemd/system/
+# needrestart runs inside apt; if it restarted this service the two would wait on each other
+mkdir -p /etc/needrestart/conf.d
+echo '$nrconf{override_rc}{qr(^auto-update\.service$)} = 0;' > /etc/needrestart/conf.d/auto-update.conf
+systemctl daemon-reload
+
+echo
+echo "What will be updated each day, along with apt packages:"
+/usr/local/sbin/auto-update --check
+echo
+read -rp "Turn on daily updates? The first one may start right away. [y/N] " answer
+case "$answer" in
+    [Yy]*)
+        systemctl enable auto-update.timer
+        systemctl restart auto-update.timer
+        echo "Daily updates are on. See what happened with: journalctl -u auto-update"
+        ;;
+    *) echo "Installed but not turned on. Run this again when you're ready." ;;
+esac

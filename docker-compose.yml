@@ -9,5 +9,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      # This machine's daily update report, for /updates (see scripts/auto-update)
+      - /var/lib/auto-update:/var/lib/auto-update:ro
     stop_signal: SIGTERM
     stop_grace_period: 10s

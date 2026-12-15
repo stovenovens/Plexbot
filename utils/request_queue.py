@@ -179,6 +179,7 @@ async def _process_entry(entry: Dict) -> Optional[str]:
     title = item_title(item)
     bold_title = f"*{escape_md(title)}*"
 
+    tvdb_id = None
     if is_movie:
         exists, radarr_movie = await request_manager.check_movie_exists_in_radarr(item["id"])
         status = radarr_status(radarr_movie) if exists else None
@@ -190,7 +191,8 @@ async def _process_entry(entry: Dict) -> Optional[str]:
             exists, _ = await request_manager.check_series_exists_in_sonarr(tvdb_id)
         in_library_text = f"{bold_title} is already in Sonarr\\. Use `/moreeps` if you want more seasons\\."
 
-    on_plex, _ = await request_manager.check_exists_in_plex(title, item_year(item), "movie" if is_movie else "show")
+    on_plex, _ = await request_manager.check_exists_in_plex(
+        title, item_year(item), "movie" if is_movie else "show", tmdb_id=item["id"], tvdb_id=tvdb_id)
     if on_plex is None:
         return None
     # Same priority as a live search: for shows, being in Sonarr comes first

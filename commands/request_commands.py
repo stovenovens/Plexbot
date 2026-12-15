@@ -239,6 +239,71 @@ def rank_results(results: list, original_query: str, preferred_countries: list, 
     return sorted(results, key=score, reverse=True)
 
 
+# "tmdb://603" from current Plex agents, "com.plexapp.agents.themoviedb://603?lang=en" from old ones
+_PLEX_ID = re.compile(r"(tmdb|themoviedb|tvdb|thetvdb)://(\d+)")
+
+
+def plex_external_ids(item: dict) -> dict[str, set[int]]:
+    """TMDB and TVDB IDs of a Plex item as returned by Tautulli, e.g. {"tmdb": {603}, "tvdb": set()}"""
+    ids = {"tmdb": set(), "tvdb": set()}
+    for guid in [item.get("guid"), *(item.get("guids") or [])]:
+        m = _PLEX_ID.search(str(guid or ""))
+        if m:
+            ids["tvdb" if "tvdb" in m.group(1) else "tmdb"].add(int(m.group(2)))
+    return ids
+
+
+def find_plex_match(items: list, title: str, year: int | None, media_type: str,
+                    tmdb_id: int | None = None, tvdb_id: int | None = None) -> dict | None:
+    """
+    Find the movie or show among Plex search results, or None.
+
+    Matches on TMDB/TVDB ID. Title and year are only used for items that have no
+    ID to compare, so a similarly named title with a different ID never matches.
+    """
+    wanted = {"tmdb": tmdb_id, "tvdb": tvdb_id}
+    without_ids = []
+
+    # Only match at the correct level - never let an episode/season result satisfy
+    # a show-level check, otherwise short titles like "Reunion" match episode
+    # titles like "Season 3 Reunion Special"
+    for item in items:
+        if (item.get("media_type") or "").lower() != media_type:
+            continue
+        ids = plex_external_ids(item)
+        comparable = [source for source, value in wanted.items() if value and ids[source]]
+        logger.info("🔍 Plex check: Comparing - '%s' (%s, tmdb=%s, tvdb=%s) vs Plex '%s' (%s, tmdb=%s, tvdb=%s)",
+                    title, year, tmdb_id, tvdb_id, item.get("title"), item.get("year"),
+                    sorted(ids["tmdb"]), sorted(ids["tvdb"]))
+        if any(int(wanted[source]) in ids[source] for source in comparable):
+            logger.info("✅ Found '%s' (%s) in Plex library by ID", item.get("title"), item.get("year"))
+            return item
+        if not comparable:
+            without_ids.append(item)
+
+    # Fuzzy similarity rather than substring containment, which is too loose.
+    # Strip leading articles before comparing so "The Reunion" == "Reunion".
+    search_title = title.lower().strip()
+    norm_search = _ARTICLES.sub("", search_title).strip()
+    for item in without_ids:
+        item_title = (item.get("title") or "").lower().strip()
+        if fuzz.token_sort_ratio(norm_search, _ARTICLES.sub("", item_title).strip()) < 85:
+            continue
+        if year and item.get("year"):
+            try:
+                # Allow 1 year difference
+                matched = abs(int(item["year"]) - int(year)) <= 1
+            except (ValueError, TypeError):
+                matched = False
+        else:
+            # With only one year known, the title has to be exact
+            matched = not year or item_title == search_title
+        if matched:
+            logger.info("✅ Found '%s' (%s) in Plex library by title", item.get("title"), item.get("year"))
+            return item
+    return None
+
+
 def radarr_status(radarr_movie: dict) -> str:
     """Where a movie already in Radarr is up to: "downloaded", "waiting" or "unmonitored" """
     if radarr_movie.get("hasFile") or radarr_movie.get("downloaded"):
@@ -699,7 +764,8 @@ class RequestManager:
             logger.debug("Failed to get TVDB ID from TMDB: %s", e)
             return None
 
-    async def check_exists_in_plex(self, title: str, year: int = None, media_type: str = "movie"):
+    async def check_exists_in_plex(self, title: str, year: int = None, media_type: str = "movie",
+                                   tmdb_id: int = None, tvdb_id: int = None):
         """
         Check if content already exists in Plex library via Tautulli API
 
@@ -707,6 +773,7 @@ class RequestManager:
             title: The title to search for
             year: Optional release year for more accurate matching
             media_type: "movie" or "show"
+            tmdb_id, tvdb_id: IDs to match on, see find_plex_match
 
         Returns:
             (exists: bool, match_info: dict or None)
@@ -775,62 +842,9 @@ class RequestManager:
                 if not search_results:
                     return False, None
 
-                # Normalize the search title for comparison
-                search_title_lower = title.lower().strip()
-
-                for item in search_results:
-                    # Skip if item is not a dictionary (could be string in some responses)
-                    if not isinstance(item, dict):
-                        logger.info("🔍 Plex check: Skipping non-dict result: %s", type(item))
-                        continue
-
-                    item_title = item.get("title", "").lower().strip()
-                    item_year = item.get("year")
-                    item_media_type = item.get("media_type", "").lower()
-
-                    logger.info("🔍 Plex check: Comparing - search='%s' (%s) vs result='%s' (%s, type=%s)",
-                               title.lower().strip(), media_type, item_title, item_year, item_media_type)
-
-                    # Map Tautulli media types to our types
-                    # Tautulli uses: movie, show, season, episode, artist, album, track
-                    # Only match at the correct level - never let an episode/season result
-                    # satisfy a show-level check, otherwise short titles like "Reunion"
-                    # match episode titles like "Season 3 Reunion Special"
-                    type_match = False
-                    if media_type == "movie" and item_media_type == "movie":
-                        type_match = True
-                    elif media_type == "show" and item_media_type == "show":
-                        type_match = True
-
-                    if not type_match:
-                        continue
-
-                    # Check title match using fuzzy similarity rather than substring containment.
-                    # Substring checks are too loose - "reunion" matches "season 3 reunion special".
-                    # Strip leading articles before comparing so "The Reunion" == "Reunion".
-                    norm_search = _ARTICLES.sub("", search_title_lower).strip()
-                    norm_item   = _ARTICLES.sub("", item_title).strip()
-                    similarity = fuzz.token_sort_ratio(norm_search, norm_item)
-                    title_match = similarity >= 85
-
-                    if title_match:
-                        # If we have a year, verify it matches (allow 1 year difference)
-                        if year and item_year:
-                            try:
-                                if abs(int(item_year) - int(year)) <= 1:
-                                    logger.info("✅ Found '%s' (%s) in Plex library", item.get("title"), item_year)
-                                    return True, item
-                            except (ValueError, TypeError):
-                                pass
-                        elif not year:
-                            # No year provided, title match is enough
-                            logger.info("✅ Found '%s' in Plex library", item.get("title"))
-                            return True, item
-                        else:
-                            # Year provided but item has no year - still accept if title matches well
-                            if item_title == search_title_lower:
-                                logger.info("✅ Found '%s' in Plex library (exact title match)", item.get("title"))
-                                return True, item
+                match = find_plex_match(search_results, title, year, media_type, tmdb_id, tvdb_id)
+                if match:
+                    return True, match
 
                 logger.info("🔍 Plex check: No match found for '%s' in %d results", title, len(search_results))
                 return False, None
@@ -1108,7 +1122,7 @@ class RequestManager:
 
         if media_type == "movie":
             # Plex first (most authoritative - content is actually available), then Radarr
-            on_plex, _ = await self.check_exists_in_plex(item.get("title", ""), year, "movie")
+            on_plex, _ = await self.check_exists_in_plex(item.get("title", ""), year, "movie", tmdb_id=tmdb_id)
             if on_plex is None:
                 return self.build_offline_card(search_id, index)
             in_radarr = None
@@ -1136,7 +1150,7 @@ class RequestManager:
             # (user cleans up Sonarr after download but keeps content on Plex)
             on_plex = False
             if not in_sonarr and not partial_seasons:
-                on_plex, _ = await self.check_exists_in_plex(item.get("name", ""), year, "show")
+                on_plex, _ = await self.check_exists_in_plex(item.get("name", ""), year, "show", tmdb_id=tmdb_id, tvdb_id=tvdb_id)
                 if on_plex is None:
                     return self.build_offline_card(search_id, index)
             text = self.format_tv_result(item, index, total, search_note=note)

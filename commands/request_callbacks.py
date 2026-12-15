@@ -20,15 +20,23 @@ from utils.helpers import escape_md, answer_callback_once, forget_callback, edit
 from utils.request_queue import request_queue, item_title, SEASON_LABELS
 from utils.request_tracker import user_mention_md
 from utils.schedule import next_scheduled_wake
-from commands.request_commands import request_manager
+from commands.request_commands import request_manager, radarr_status
 
 logger = logging.getLogger(__name__)
 
 # Season choice on a button -> Sonarr monitor option
 MONITOR_OPTIONS = {"all": "all", "latest": "latestSeason", "first": "firstSeason"}
 
+# Shown when a movie is already in Radarr and needs nothing done
+RADARR_STATUS_TEXT = {
+    "downloaded": "has already been downloaded\\!\n\n🍿 It should be on Plex shortly\\.",
+    "waiting": "is already in Radarr, but hasn't downloaded yet\\.\n\n"
+               "⏳ It will download once a release is available\\.",
+}
 
-async def build_movie_success_message(movie, title, radarr_id, request_tracker):
+
+async def build_movie_success_message(movie, title, radarr_id, request_tracker,
+                                      outcome="has been added to Radarr"):
     """Build success message for movie add, including release date and search status"""
     release_date = movie.get("release_date")
     is_unreleased = request_tracker.is_release_date_future(release_date) if release_date else False
@@ -36,7 +44,7 @@ async def build_movie_success_message(movie, title, radarr_id, request_tracker):
     if is_unreleased:
         release_display = request_tracker.get_release_date_display(release_date)
         return (
-            f"✅ *{escape_md(title)}* has been added to Radarr\\!\n\n"
+            f"✅ *{escape_md(title)}* {outcome}\\!\n\n"
             f"📅 *Release Date:* {escape_md(release_display)}\n\n"
             f"⏳ This movie hasn't been released yet\\. "
             f"We'll start looking for it closer to the release date\\.\n\n"
@@ -48,13 +56,13 @@ async def build_movie_success_message(movie, title, radarr_id, request_tracker):
 
     if search_done and result_count > 0:
         return (
-            f"✅ *{escape_md(title)}* has been added to Radarr\\!\n\n"
+            f"✅ *{escape_md(title)}* {outcome}\\!\n\n"
             f"🔍 Found {result_count} release\\(s\\) \\- downloading now\\!\n\n"
             f"📬 You'll be notified when it's available\\."
         )
     elif search_done and result_count == 0:
         return (
-            f"✅ *{escape_md(title)}* has been added to Radarr\\!\n\n"
+            f"✅ *{escape_md(title)}* {outcome}\\!\n\n"
             f"⚠️ No releases found yet\\. This could mean:\n"
             f"• The movie is older/niche and may be hard to find\n"
             f"• It may take time for releases to appear\n\n"
@@ -62,7 +70,7 @@ async def build_movie_success_message(movie, title, radarr_id, request_tracker):
         )
     else:
         return (
-            f"✅ *{escape_md(title)}* has been added to Radarr\\!\n\n"
+            f"✅ *{escape_md(title)}* {outcome}\\!\n\n"
             f"📬 You'll be notified when it's available\\."
         )
 
@@ -135,7 +143,7 @@ def _search_id_from_callback(callback_data: str):
     Pull the parent search session id out of a request button's callback data.
 
     Formats:
-      movie_nav_/tv_nav_/add_movie_/add_tv_/sonarr_partial_{search_id}_{index}
+      movie_nav_/tv_nav_/add_movie_/add_tv_/monitor_movie_/sonarr_partial_{search_id}_{index}
       wake_server_/later_{option}_{search_id}_{index}
       cancel_search_{search_id}
       select_season_{option}_{search_id}
@@ -143,7 +151,8 @@ def _search_id_from_callback(callback_data: str):
     Returns None for buttons that don't belong to a search session.
     """
     parts = callback_data.split("_")
-    if callback_data.startswith(("movie_nav_", "tv_nav_", "add_movie_", "add_tv_", "sonarr_partial_",
+    if callback_data.startswith(("movie_nav_", "tv_nav_", "add_movie_", "add_tv_", "monitor_movie_",
+                                 "sonarr_partial_",
                                  "wake_server_", "later_")):
         return "_".join(parts[2:-1]) if len(parts) >= 4 else None
     if callback_data.startswith("cancel_search_"):
@@ -209,12 +218,17 @@ async def _dispatch_request_callback(query, callback_data, context):
         await handle_add_later(query, callback_data)
     elif callback_data.startswith("add_movie_"):
         await handle_add_movie(query, callback_data)
+    elif callback_data.startswith("monitor_movie_"):
+        await handle_monitor_movie(query, callback_data)
+    elif callback_data in ("radarr_downloaded", "radarr_waiting"):
+        text = RADARR_STATUS_TEXT[callback_data.removeprefix("radarr_")]
+        await edit_card(query, f"This movie {text}", parse_mode=ParseMode.MARKDOWN_V2)
     elif callback_data.startswith("add_tv_"):
         await handle_add_tv(query, callback_data)
     elif callback_data.startswith("cancel_search_"):
         await handle_cancel_search(query, callback_data)
     elif callback_data == "already_added":
-        already_text = "✅ This content is already in Radarr/Sonarr\\!\n\n_It may still be downloading or processing\\._"
+        already_text = "✅ This show is already in Sonarr\\!\n\n_It may still be downloading or processing\\._"
         if query.message.photo:
             await query.edit_message_caption(caption=already_text, parse_mode=ParseMode.MARKDOWN_V2)
         else:
@@ -623,7 +637,7 @@ async def handle_add_movie(query, callback_data):
     username = query.from_user.username or query.from_user.first_name
 
     # Check if already on Plex before adding
-    on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie")
+    on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie", tmdb_id=tmdb_id)
     if on_plex is None:
         text, keyboard, _ = request_manager.build_offline_card(search_id, index)
         await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
@@ -639,15 +653,9 @@ async def handle_add_movie(query, callback_data):
 
     # Check if already in Radarr
     if tmdb_id:
-        in_radarr, _ = await request_manager.check_movie_exists_in_radarr(tmdb_id)
+        in_radarr, radarr_movie = await request_manager.check_movie_exists_in_radarr(tmdb_id)
         if in_radarr:
-            msg = (f"✅ *{escape_md(title)}* is already in Radarr\\!\n\n"
-                   f"_It may still be downloading or processing\\._")
-            if query.message.photo:
-                await query.edit_message_caption(caption=msg, parse_mode=ParseMode.MARKDOWN_V2)
-            else:
-                await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
-            request_manager.active_searches.pop(search_id, None)
+            await _handle_movie_in_radarr(query, search_id, movie, radarr_movie)
             return
 
     # Check for duplicate request
@@ -738,6 +746,41 @@ async def handle_add_movie(query, callback_data):
         # Show root folder selection
         await show_root_folder_selection(query, movie_data, "movie")
 
+async def handle_monitor_movie(query, callback_data):
+    """Start monitoring a movie that's in Radarr but being ignored"""
+    search_id, _, _, movie = _parse_result_button(callback_data)
+    # Look again: it may have changed since the card was shown
+    in_radarr, radarr_movie = await request_manager.check_movie_exists_in_radarr(movie.get("id"))
+    if not in_radarr:
+        await edit_card(
+            query, "❌ Couldn't find this movie in Radarr\\. The server may be offline, or it was removed\\. "
+                   "Please search again\\.", parse_mode=ParseMode.MARKDOWN_V2)
+        return
+    await _handle_movie_in_radarr(query, search_id, movie, radarr_movie)
+
+
+async def _handle_movie_in_radarr(query, search_id, movie, radarr_movie):
+    """Finish a request for a movie already in Radarr, monitoring it first if needed"""
+    from utils.request_tracker import request_tracker
+
+    title = movie.get("title", "Unknown")
+    status = radarr_status(radarr_movie)
+    if status != "unmonitored":
+        text = f"*{escape_md(title)}* {RADARR_STATUS_TEXT[status]}"
+    else:
+        await edit_card(query, "🔍 Asking Radarr to look for it\\.\\.\\.", parse_mode=ParseMode.MARKDOWN_V2)
+        username = query.from_user.username or query.from_user.first_name
+        success, error = await monitor_movie_in_radarr(movie, radarr_movie["id"], query.from_user.id, username)
+        if success:
+            text = await build_movie_success_message(
+                movie, title, radarr_movie["id"], request_tracker, outcome="is now monitored in Radarr")
+        else:
+            text = f"❌ Failed to monitor movie: {escape_md(error)}"
+
+    await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2)
+    request_manager.active_searches.pop(search_id, None)
+
+
 async def handle_add_tv(query, callback_data):
     """Handle adding TV series to Sonarr"""
     from utils.request_tracker import request_tracker
@@ -773,7 +816,8 @@ async def handle_add_tv(query, callback_data):
     username = query.from_user.username or query.from_user.first_name
 
     # Check if already on Plex before adding
-    on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show")
+    tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id) if tmdb_id else None
+    on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show", tmdb_id=tmdb_id, tvdb_id=tvdb_id)
     if on_plex is None:
         text, keyboard, _ = request_manager.build_offline_card(search_id, index)
         await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
@@ -788,19 +832,17 @@ async def handle_add_tv(query, callback_data):
         return
 
     # Check if already in Sonarr
-    if tmdb_id:
-        tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id)
-        if tvdb_id:
-            in_sonarr, _ = await request_manager.check_series_exists_in_sonarr(tvdb_id)
-            if in_sonarr:
-                msg = (f"✅ *{escape_md(name)}* is already in Sonarr\\!\n\n"
-                       f"_It may still be downloading or processing\\._")
-                if query.message.photo:
-                    await query.edit_message_caption(caption=msg, parse_mode=ParseMode.MARKDOWN_V2)
-                else:
-                    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
-                request_manager.active_searches.pop(search_id, None)
-                return
+    if tvdb_id:
+        in_sonarr, _ = await request_manager.check_series_exists_in_sonarr(tvdb_id)
+        if in_sonarr:
+            msg = (f"✅ *{escape_md(name)}* is already in Sonarr\\!\n\n"
+                   f"_It may still be downloading or processing\\._")
+            if query.message.photo:
+                await query.edit_message_caption(caption=msg, parse_mode=ParseMode.MARKDOWN_V2)
+            else:
+                await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
+            request_manager.active_searches.pop(search_id, None)
+            return
 
     # Check for duplicate request
     existing_request = request_tracker.find_existing_request("tv", tmdb_id)
@@ -1183,6 +1225,45 @@ def _arr_error_message(resp) -> str:
     except Exception:
         pass
     return f"HTTP {resp.status_code}"
+
+
+async def monitor_movie_in_radarr(movie, radarr_id, user_id, username):
+    """
+    Set an existing Radarr movie to monitored and track the request.
+    Doesn't start a search. Returns (success, error).
+    """
+    from utils.request_tracker import request_tracker
+
+    title = movie.get("title", "Unknown")
+    try:
+        async with AsyncClient(timeout=ADD_TIMEOUT) as client:
+            resp = await client.put(
+                f"{RADARR_URL.rstrip('/')}/api/v3/movie/editor",
+                headers={"X-Api-Key": RADARR_API_KEY},
+                json={"movieIds": [radarr_id], "monitored": True}
+            )
+    except (ConnectError, ConnectTimeout) as e:
+        logger.warning("⚠️ Couldn't connect to Radarr: %s", e)
+        return False, OFFLINE_ERROR
+    except (TimeoutException, TransportError) as e:
+        logger.warning("⚠️ Radarr didn't respond when monitoring '%s': %s", title, type(e).__name__)
+        return False, "Radarr took too long to respond. Please try again in a minute."
+    if resp.status_code not in (200, 202):
+        logger.error("❌ Radarr returned %d when monitoring '%s': %s", resp.status_code, title, resp.text)
+        return False, _arr_error_message(resp)
+
+    logger.info("👁️ Now monitoring '%s' in Radarr (ID: %s) for %s", title, radarr_id, username)
+    existing = request_tracker.find_existing_request("movie", movie.get("id"))
+    if existing:
+        request_tracker.add_subscriber(existing["id"], user_id, username)
+    else:
+        release_date = movie.get("release_date") or ""
+        request_tracker.add_request(
+            media_type="movie", title=title, year=int(release_date[:4]) if release_date else 0,
+            user_id=user_id, username=username, tmdb_id=movie.get("id"),
+            radarr_id=radarr_id, release_date=movie.get("release_date")
+        )
+    return True, None
 
 
 async def add_movie_to_radarr(movie, root_folder, quality_profile, user_id=None, username=None):

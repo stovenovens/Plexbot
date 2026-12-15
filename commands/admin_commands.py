@@ -142,13 +142,13 @@ async def testrequest_command(update, context: CallbackContext):
         await send_command_response(update, context, f"❌ Test failed: {escape_md(str(e))}", parse_mode=ParseMode.MARKDOWN_V2)
 
 async def logs_command(update, context: CallbackContext):
-    """Show recent log entries from current session"""
+    """Show the most recent entries in today's log"""
     user_id = update.effective_user.id
     if user_id not in OFF_USER_IDS:  # Only authorized users
         return await send_command_response(update, context, "❌ Not authorized.")
     
     try:
-        # Read the entire current session log file
+        # Read today's log file
         log_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'logs', 'bot.log')
         with open(log_file, 'r', encoding='utf-8') as f:
             lines = f.readlines()

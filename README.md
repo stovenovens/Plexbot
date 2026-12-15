@@ -139,6 +139,8 @@ docker compose restart
 docker compose pull && docker compose up -d
 ```
 
+Today's log is `logs/bot.log`. Previous days are kept for 30 days as `logs/bot-YYYY-MM-DD.log`.
+
 ### Automatic Daily Updates (Optional)
 
 `scripts/auto-update` keeps a machine's apt packages and Docker Compose containers up to date. Install it on both the Plex server and the Raspberry Pi. From this repository, with your own user and address:

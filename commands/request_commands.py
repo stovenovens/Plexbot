@@ -239,6 +239,13 @@ def rank_results(results: list, original_query: str, preferred_countries: list, 
     return sorted(results, key=score, reverse=True)
 
 
+def radarr_status(radarr_movie: dict) -> str:
+    """Where a movie already in Radarr is up to: "downloaded", "waiting" or "unmonitored" """
+    if radarr_movie.get("hasFile") or radarr_movie.get("downloaded"):
+        return "downloaded"
+    return "waiting" if radarr_movie.get("monitored") else "unmonitored"
+
+
 def build_search_note(raw_query: str, used_query: str, preferred_countries: list) -> str | None:
     """
     Build a small italic footnote showing what the bot actually searched.
@@ -909,7 +916,7 @@ class RequestManager:
             return f"❌ Error formatting TV result"
     
     def create_movie_keyboard(self, movie: dict, index: int, total: int, search_id: str,
-                               already_in_radarr: bool = False, already_on_plex: bool = False):
+                               in_radarr: str | None = None, already_on_plex: bool = False):
         """Create inline keyboard for movie result
 
         Args:
@@ -917,7 +924,7 @@ class RequestManager:
             index: Current result index
             total: Total results
             search_id: Search session ID
-            already_in_radarr: True if movie exists in Radarr
+            in_radarr: radarr_status() of the movie, or None if it isn't in Radarr
             already_on_plex: True if movie exists in Plex library
         """
         keyboard = []
@@ -946,8 +953,14 @@ class RequestManager:
         action_row = []
         if already_on_plex:
             action_row.append(InlineKeyboardButton("✅ Already on Plex!", callback_data="already_on_plex"))
-        elif already_in_radarr:
-            action_row.append(InlineKeyboardButton("✅ Already in Radarr!", callback_data="already_added"))
+        elif in_radarr == "downloaded":
+            action_row.append(InlineKeyboardButton("✅ Downloaded", callback_data="radarr_downloaded"))
+        elif in_radarr == "waiting":
+            action_row.append(InlineKeyboardButton("⏳ Waiting for download", callback_data="radarr_waiting"))
+        elif in_radarr == "unmonitored":
+            action_row.append(InlineKeyboardButton(
+                "⚠️ Not monitored - tap to get it", callback_data=f"monitor_movie_{search_id}_{index}"
+            ))
         else:
             if RADARR_URL and RADARR_API_KEY:
                 action_row.append(InlineKeyboardButton("➕ Add Movie", callback_data=f"add_movie_{search_id}_{index}"))
@@ -1098,12 +1111,14 @@ class RequestManager:
             on_plex, _ = await self.check_exists_in_plex(item.get("title", ""), year, "movie")
             if on_plex is None:
                 return self.build_offline_card(search_id, index)
-            in_radarr = False
+            in_radarr = None
             if tmdb_id and not on_plex:
-                in_radarr, _ = await self.check_movie_exists_in_radarr(tmdb_id)
+                exists, radarr_movie = await self.check_movie_exists_in_radarr(tmdb_id)
+                if exists:
+                    in_radarr = radarr_status(radarr_movie)
             text = self.format_movie_result(item, index, total, search_note=note)
             keyboard = self.create_movie_keyboard(
-                item, index, total, search_id, already_in_radarr=in_radarr, already_on_plex=on_plex
+                item, index, total, search_id, in_radarr=in_radarr, already_on_plex=on_plex
             )
         else:
             # Sonarr first (requires TVDB ID lookup from TMDB)

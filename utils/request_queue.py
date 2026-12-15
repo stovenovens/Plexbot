@@ -170,16 +170,19 @@ async def _process_entry(entry: Dict) -> Optional[str]:
     Try to add one saved request.
     Returns the MarkdownV2 outcome to announce, or None to try again later.
     """
-    from commands.request_commands import request_manager
-    from commands.request_callbacks import OFFLINE_ERROR, add_movie_to_radarr, add_tv_to_sonarr
+    from commands.request_commands import request_manager, radarr_status
+    from commands.request_callbacks import (
+        OFFLINE_ERROR, RADARR_STATUS_TEXT, add_movie_to_radarr, add_tv_to_sonarr, monitor_movie_in_radarr
+    )
 
     item, is_movie = entry["item"], entry["media_type"] == "movie"
     title = item_title(item)
     bold_title = f"*{escape_md(title)}*"
 
     if is_movie:
-        exists, _ = await request_manager.check_movie_exists_in_radarr(item["id"])
-        in_library_text = f"{bold_title} is already in Radarr\\. It may still be downloading\\."
+        exists, radarr_movie = await request_manager.check_movie_exists_in_radarr(item["id"])
+        status = radarr_status(radarr_movie) if exists else None
+        in_library_text = f"{bold_title} {RADARR_STATUS_TEXT.get(status, '')}"
     else:
         tvdb_id = await request_manager.get_tvdb_id_from_tmdb(item["id"])
         exists = False
@@ -193,6 +196,20 @@ async def _process_entry(entry: Dict) -> Optional[str]:
     # Same priority as a live search: for shows, being in Sonarr comes first
     if on_plex and (is_movie or not exists):
         return f"🍿 {bold_title} is already on Plex, so you can watch it now\\!"
+    if is_movie and status == "unmonitored":
+        first = entry["users"][0]
+        success, error = await monitor_movie_in_radarr(
+            item, radarr_movie["id"], first["user_id"], first["username"])
+        if success:
+            tracked = request_tracker.find_existing_request("movie", item["id"])
+            for user in entry["users"][1:]:
+                if tracked:
+                    request_tracker.add_subscriber(tracked["id"], user["user_id"], user["username"])
+            if not request_tracker.is_release_date_future(item.get("release_date")):
+                await request_tracker.check_radarr_indexer_results(radarr_movie["id"])  # Starts a search
+            return (f"✅ Your saved request {bold_title} is now monitored in Radarr\\!\n\n"
+                    f"📬 You'll be notified when it's available\\.")
+        return _failed_attempt(entry, title, bold_title, error, OFFLINE_ERROR)
     if exists:
         tracked = request_tracker.find_existing_request(entry["media_type"], item["id"])
         if tracked:
@@ -219,7 +236,12 @@ async def _process_entry(entry: Dict) -> Optional[str]:
             return (f"✅ Your saved request {bold_title} has been added\\!\n_{details}_\n\n"
                     f"📬 You'll be notified when it's available\\.")
 
-    if error == OFFLINE_ERROR:
+    return _failed_attempt(entry, title, bold_title, error, OFFLINE_ERROR)
+
+
+def _failed_attempt(entry: Dict, title: str, bold_title: str, error: str, offline_error: str) -> Optional[str]:
+    """Count a failed add. Returns the message to announce, or None to try again later"""
+    if error == offline_error:
         return None
     entry["attempts"] += 1
     logger.warning("⚠️ Saved request '%s' failed (attempt %d): %s", title, entry["attempts"], error)

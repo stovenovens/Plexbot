@@ -35,3 +35,9 @@ def in_scheduled_hours(now: datetime) -> bool:
         if start <= now < end:
             return True
     return False
+
+
+def next_scheduled_wake(now: datetime) -> datetime:
+    """The next scheduled wake after now"""
+    today = wake_time_on(now)
+    return today if today > now else wake_time_on(now + timedelta(days=1))

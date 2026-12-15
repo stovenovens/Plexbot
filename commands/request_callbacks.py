@@ -3,20 +3,29 @@ Request system callback handlers
 Handles inline keyboard interactions for movie/TV requests
 """
 
+import asyncio
 import logging
 from datetime import datetime
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from wakeonlan import send_magic_packet
 from httpx import AsyncClient, ConnectError, ConnectTimeout, TimeoutException, TransportError
 
 from config import (
-    RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ, TMDB_BEARER_TOKEN
+    RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ, TMDB_BEARER_TOKEN,
+    PLEX_MAC, PLEX_BROADCAST_IP, SILENT_NOTIFICATIONS
 )
 from utils.helpers import escape_md, answer_callback_once, forget_callback, edit_card
+from utils.request_queue import request_queue, item_title, SEASON_LABELS
+from utils.request_tracker import user_mention_md
+from utils.schedule import next_scheduled_wake
 from commands.request_commands import request_manager
 
 logger = logging.getLogger(__name__)
+
+# Season choice on a button -> Sonarr monitor option
+MONITOR_OPTIONS = {"all": "all", "latest": "latestSeason", "first": "firstSeason"}
 
 
 async def build_movie_success_message(movie, title, radarr_id, request_tracker):
@@ -127,13 +136,15 @@ def _search_id_from_callback(callback_data: str):
 
     Formats:
       movie_nav_/tv_nav_/add_movie_/add_tv_/sonarr_partial_{search_id}_{index}
+      wake_server_/later_{option}_{search_id}_{index}
       cancel_search_{search_id}
       select_season_{option}_{search_id}
       select_root_/select_quality_{media_type}_{search_id}_{id}
     Returns None for buttons that don't belong to a search session.
     """
     parts = callback_data.split("_")
-    if callback_data.startswith(("movie_nav_", "tv_nav_", "add_movie_", "add_tv_", "sonarr_partial_")):
+    if callback_data.startswith(("movie_nav_", "tv_nav_", "add_movie_", "add_tv_", "sonarr_partial_",
+                                 "wake_server_", "later_")):
         return "_".join(parts[2:-1]) if len(parts) >= 4 else None
     if callback_data.startswith("cancel_search_"):
         return "_".join(parts[2:]) if len(parts) >= 3 else None
@@ -169,8 +180,12 @@ async def handle_request_callback(update, context: CallbackContext):
                 await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
                 return
 
+        if callback_data.startswith("unsave_"):
+            await handle_unsave(query, callback_data)  # May answer with an alert
+            return
+
         await answer_callback_once(query)  # Acknowledge the press before slow work
-        await _dispatch_request_callback(query, callback_data)
+        await _dispatch_request_callback(query, callback_data, context)
 
     except Exception as e:
         logger.error("❌ Request callback handler error: %s", e)
@@ -183,13 +198,15 @@ async def handle_request_callback(update, context: CallbackContext):
         forget_callback(query)
 
 
-async def _dispatch_request_callback(query, callback_data):
+async def _dispatch_request_callback(query, callback_data, context):
     """Route a request button press to its handler."""
     # Parse callback data
-    if callback_data.startswith("movie_nav_"):
-        await handle_movie_navigation(query, callback_data)
-    elif callback_data.startswith("tv_nav_"):
-        await handle_tv_navigation(query, callback_data)
+    if callback_data.startswith(("movie_nav_", "tv_nav_")):
+        await handle_navigation(query, callback_data)
+    elif callback_data.startswith("wake_server_"):
+        await handle_wake_server(query, callback_data, context)
+    elif callback_data.startswith("later_"):
+        await handle_add_later(query, callback_data)
     elif callback_data.startswith("add_movie_"):
         await handle_add_movie(query, callback_data)
     elif callback_data.startswith("add_tv_"):
@@ -381,225 +398,195 @@ async def handle_sonarr_partial(query, callback_data):
         await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
-async def handle_movie_navigation(query, callback_data):
-    """Handle movie result navigation"""
-    parts = callback_data.split("_")
-    if len(parts) < 4:
-        return
-    
-    search_id = "_".join(parts[2:-1])  # Reconstruct search_id
-    new_index = int(parts[-1])
-    
-    # Get search data
-    search_data = request_manager.active_searches.get(search_id)
-    if not search_data:
-        expired_text = "❌ Search session expired\\. Please search again\\."
-        if query.message.photo:
-            await query.edit_message_caption(caption=expired_text, parse_mode=ParseMode.MARKDOWN_V2)
-        else:
-            await query.edit_message_text(expired_text, parse_mode=ParseMode.MARKDOWN_V2)
-        return
-    
-    # Check user permission
-    if search_data["user_id"] != query.from_user.id:
-        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
-        return
-    
-    # Get movie result
-    results = search_data["results"]
-    if new_index < 0 or new_index >= len(results):
-        return
-
-    movie = results[new_index]
-    search_data["current_index"] = new_index
-    search_note = search_data.get("search_note")
-
-    # Get movie info for checks
-    tmdb_id = movie.get("id")
-    title = movie.get("title", "")
-    year = None
-    if movie.get("release_date"):
-        try:
-            year = int(movie["release_date"][:4])
-        except (ValueError, IndexError):
-            pass
-
-    # Check Plex first (most authoritative - content is actually available)
-    on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie")
-    if on_plex is None:
-        plex_err = "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\."
-        if query.message.photo:
-            await query.edit_message_caption(caption=plex_err, parse_mode=ParseMode.MARKDOWN_V2)
-        else:
-            await query.edit_message_text(plex_err, parse_mode=ParseMode.MARKDOWN_V2)
-        return
-    already_on_plex = on_plex
-
-    # Then check Radarr if not on Plex
-    already_in_radarr = False
-    if tmdb_id and not already_on_plex:
-        exists, _ = await request_manager.check_movie_exists_in_radarr(tmdb_id)
-        already_in_radarr = exists
-
-    # Update message
-    msg = request_manager.format_movie_result(movie, new_index, len(results), search_note=search_note)
-    keyboard = request_manager.create_movie_keyboard(
-        movie, new_index, len(results), search_id,
-        already_in_radarr=already_in_radarr, already_on_plex=already_on_plex
+async def _send_result_card(bot, chat_id, thread_id, search_data, card, prefix=""):
+    """Send a search result as a new message and remember it as the search's current card"""
+    text, keyboard, poster_url = card
+    text = prefix + text
+    common = dict(
+        chat_id=chat_id, message_thread_id=thread_id, parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=keyboard, disable_notification=SILENT_NOTIFICATIONS
     )
-    poster_url = request_manager.get_poster_url(movie.get("poster_path"))
-    
-    # Handle image updates properly
+    if poster_url:
+        sent = await bot.send_photo(photo=poster_url, caption=text, **common)
+    else:
+        sent = await bot.send_message(text=text, **common)
+    search_data["chat_id"] = sent.chat_id
+    search_data["message_id"] = sent.message_id
+
+
+async def _replace_result_card(query, search_data, card, prefix=""):
+    """Swap the card for a new message (a photo message can't change to another poster by editing text)"""
+    message = query.message
+    await _send_result_card(query.get_bot(), message.chat_id, message.message_thread_id, search_data, card, prefix)
     try:
-        # Get chat info from the original message
-        chat_id = query.message.chat_id
-        message_thread_id = query.message.message_thread_id
-        
-        # Delete old message and send new one with correct image
         await query.delete_message()
-        
-        # Import the bot from context (available in callback context)
-        from config import SILENT_NOTIFICATIONS
-        
-        if poster_url:
-            sent = await query.get_bot().send_photo(
-                chat_id=chat_id,
-                photo=poster_url,
-                caption=msg,
-                message_thread_id=message_thread_id,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=keyboard,
-                disable_notification=SILENT_NOTIFICATIONS
-            )
-        else:
-            sent = await query.get_bot().send_message(
-                chat_id=chat_id,
-                text=msg,
-                message_thread_id=message_thread_id,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=keyboard,
-                disable_notification=SILENT_NOTIFICATIONS
-            )
-        search_data["chat_id"] = sent.chat_id
-        search_data["message_id"] = sent.message_id
     except Exception as e:
-        logger.error("❌ Failed to update movie navigation: %s", e)
+        logger.warning("⚠️ Couldn't delete the old result card: %s", e)
 
-async def handle_tv_navigation(query, callback_data):
-    """Handle TV show result navigation"""
+
+def _parse_result_button(callback_data):
+    """Split {word}_{word}_{search_id}_{index}. Returns (search_id, index, search_data, item)"""
     parts = callback_data.split("_")
-    if len(parts) < 4:
-        return
-    
-    search_id = "_".join(parts[2:-1])  # Reconstruct search_id
-    new_index = int(parts[-1])
-    
-    # Get search data
-    search_data = request_manager.active_searches.get(search_id)
-    if not search_data:
-        expired_text = "❌ Search session expired\\. Please search again\\."
-        if query.message.photo:
-            await query.edit_message_caption(caption=expired_text, parse_mode=ParseMode.MARKDOWN_V2)
-        else:
-            await query.edit_message_text(expired_text, parse_mode=ParseMode.MARKDOWN_V2)
-        return
-    
-    # Check user permission
-    if search_data["user_id"] != query.from_user.id:
-        await answer_callback_once(query, "❌ This is not your search.", show_alert=True)
-        return
-    
-    # Get TV show result
-    results = search_data["results"]
-    if new_index < 0 or new_index >= len(results):
+    search_id, index = "_".join(parts[2:-1]), int(parts[-1])
+    search_data = request_manager.active_searches[search_id]
+    return search_id, index, search_data, search_data["results"][index]
+
+
+async def handle_navigation(query, callback_data):
+    """Show another search result (Previous/Next)"""
+    search_id, index, search_data, _ = _parse_result_button(callback_data)
+    search_data["current_index"] = index
+    search_data.pop("wake_token", None)  # Moving on cancels "bring this card back when awake"
+    card = await request_manager.build_result_card(search_id, index)
+    await _replace_result_card(query, search_data, card)
+
+
+# How long to wait for the server to start after "Wake server now"
+WAKE_TIMEOUT_SECONDS = 300
+WAKE_POLL_SECONDS = 10
+
+
+async def handle_wake_server(query, callback_data, context):
+    """Wake the server, then bring the search back once it's ready"""
+    search_id, index, search_data, item = _parse_result_button(callback_data)
+    title = escape_md(item_title(item))
+
+    try:
+        if not PLEX_MAC:
+            raise ValueError("Wake-on-LAN isn't set up")
+        send_magic_packet(PLEX_MAC, ip_address=PLEX_BROADCAST_IP)
+    except Exception as e:
+        logger.error("❌ Wake from request failed: %s", e)
+        await edit_card(
+            query, f"❌ Couldn't wake the server: {escape_md(str(e))}\n\nYou can still save *{title}* for later\\.",
+            parse_mode=ParseMode.MARKDOWN_V2, reply_markup=_wake_keyboard(search_id, index, retry=False)
+        )
         return
 
-    show = results[new_index]
-    search_data["current_index"] = new_index
-    search_note = search_data.get("search_note")
+    logger.info("⚡ Server woken from a request for '%s'", item_title(item))
+    token = object()
+    search_data["wake_token"] = token
+    search_data["created_at"] = datetime.now()  # Don't let the search expire while waiting
+    await edit_card(
+        query,
+        f"⚡ *Waking the server\\.\\.\\.*\n\nThis usually takes a couple of minutes\\. "
+        f"I'll tag you here when you can add *{title}*\\.",
+        parse_mode=ParseMode.MARKDOWN_V2, reply_markup=_wake_keyboard(search_id, index, retry=False)
+    )
+    # In the background: updates are handled one at a time, so waiting here would block everyone
+    context.application.create_task(_show_card_when_awake(query, search_id, index, search_data["type"], token))
 
-    # Get show info for checks
-    name = show.get("name", "")
-    year = None
-    if show.get("first_air_date"):
-        try:
-            year = int(show["first_air_date"][:4])
-        except (ValueError, IndexError):
-            pass
 
-    # Check Sonarr first (requires TVDB ID lookup from TMDB)
-    already_in_sonarr = False
-    sonarr_partial_seasons: list[int] = []
-    tmdb_id = show.get("id")
-    if tmdb_id:
-        tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id)
-        if tvdb_id:
-            exists, series_data = await request_manager.check_series_exists_in_sonarr(tvdb_id)
-            if exists and series_data:
-                is_partial, tracked = request_manager.get_sonarr_season_coverage(series_data)
-                if is_partial:
-                    sonarr_partial_seasons = tracked
-                else:
-                    already_in_sonarr = True
+def _wake_keyboard(search_id, index, retry):
+    rows = [[InlineKeyboardButton("🕓 Add it later instead", callback_data=f"later_add_{search_id}_{index}")],
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_search_{search_id}")]]
+    if retry:
+        rows.insert(0, [InlineKeyboardButton("⚡ Try again", callback_data=f"wake_server_{search_id}_{index}")])
+    return InlineKeyboardMarkup(rows)
 
-    # Only check Plex if not in Sonarr at all
-    # (user cleans up Sonarr after download but keeps content on Plex)
-    already_on_plex = False
-    if not already_in_sonarr and not sonarr_partial_seasons:
-        on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show")
-        if on_plex is None:
-            plex_err = "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\."
-            if query.message.photo:
-                await query.edit_message_caption(caption=plex_err, parse_mode=ParseMode.MARKDOWN_V2)
-            else:
-                await query.edit_message_text(plex_err, parse_mode=ParseMode.MARKDOWN_V2)
+
+async def _show_card_when_awake(query, search_id, index, media_type, token):
+    """Wait for the server, then re-show the result with its normal buttons"""
+    def still_waiting():
+        # False once the user cancels, saves it for later, moves on or wakes again
+        return request_manager.active_searches.get(search_id, {}).get("wake_token") is token
+
+    try:
+        deadline = asyncio.get_running_loop().time() + WAKE_TIMEOUT_SECONDS
+        ready = False
+        while not ready and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(WAKE_POLL_SECONDS)
+            if not still_waiting():
+                return
+            ready = await request_manager.server_ready(media_type)
+
+        card = await request_manager.build_result_card(search_id, index) if ready else None
+        if not still_waiting():
             return
-        already_on_plex = on_plex
-
-    # Update message
-    msg = request_manager.format_tv_result(show, new_index, len(results), search_note=search_note)
-    keyboard = request_manager.create_tv_keyboard(
-        show, new_index, len(results), search_id,
-        already_in_sonarr=already_in_sonarr, already_on_plex=already_on_plex,
-        sonarr_partial_seasons=sonarr_partial_seasons,
-    )
-    poster_url = request_manager.get_poster_url(show.get("poster_path"))
-    
-    # Handle image updates properly
-    try:
-        # Get chat info from the original message
-        chat_id = query.message.chat_id
-        message_thread_id = query.message.message_thread_id
-        
-        # Delete old message and send new one with correct image
-        await query.delete_message()
-        
-        # Import the bot from context (available in callback context)
-        from config import SILENT_NOTIFICATIONS
-        
-        if poster_url:
-            sent = await query.get_bot().send_photo(
-                chat_id=chat_id,
-                photo=poster_url,
-                caption=msg,
-                message_thread_id=message_thread_id,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=keyboard,
-                disable_notification=SILENT_NOTIFICATIONS
-            )
+        search_data = request_manager.active_searches[search_id]
+        search_data.pop("wake_token")
+        if ready:
+            user = query.from_user
+            mention = user_mention_md(user.id, user.username or user.first_name)
+            await _replace_result_card(query, search_data, card, prefix=f"⚡ {mention}, the server is awake\\!\n\n")
         else:
-            sent = await query.get_bot().send_message(
-                chat_id=chat_id,
-                text=msg,
-                message_thread_id=message_thread_id,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=keyboard,
-                disable_notification=SILENT_NOTIFICATIONS
+            await edit_card(
+                query, "😴 *The server hasn't started yet\\.*\n\nTry waking it again, or save this for later\\.",
+                parse_mode=ParseMode.MARKDOWN_V2, reply_markup=_wake_keyboard(search_id, index, retry=True)
             )
-        search_data["chat_id"] = sent.chat_id
-        search_data["message_id"] = sent.message_id
     except Exception as e:
-        logger.error("❌ Failed to update TV navigation: %s", e)
+        logger.error("❌ Couldn't bring back search %s after waking the server: %s", search_id, e)
+
+
+async def handle_add_later(query, callback_data):
+    """Save a request to be added when the server is next on"""
+    from utils.request_tracker import request_tracker
+
+    option = callback_data.split("_")[1]  # "add", or a season choice: "all", "latest", "first"
+    search_id, index, search_data, item = _parse_result_button(callback_data)
+    media_type, title = search_data["type"], escape_md(item_title(item))
+    search_data.pop("wake_token", None)
+
+    if not (RADARR_URL and RADARR_API_KEY if media_type == "movie" else SONARR_URL and SONARR_API_KEY):
+        await edit_card(query, "❌ Radarr/Sonarr not configured\\. Contact admin\\.", parse_mode=ParseMode.MARKDOWN_V2)
+        return
+
+    user_id = query.from_user.id
+    username = query.from_user.username or query.from_user.first_name
+
+    # Already added earlier and still on its way: just join its notification list
+    existing = request_tracker.find_existing_request(media_type, item.get("id"))
+    if existing:
+        request_tracker.add_subscriber(existing["id"], user_id, username)
+        request_manager.active_searches.pop(search_id, None)
+        await edit_card(
+            query, f"👥 *{title}* has already been requested\\.\n\n📬 You'll be notified when it's available\\.",
+            parse_mode=ParseMode.MARKDOWN_V2
+        )
+        return
+
+    saved = request_queue.find(media_type, item["id"])
+    if media_type == "tv" and option == "add" and not saved:
+        keyboard = [
+            [InlineKeyboardButton("📦 All Seasons", callback_data=f"later_all_{search_id}_{index}")],
+            [InlineKeyboardButton("📺 Latest Season", callback_data=f"later_latest_{search_id}_{index}")],
+            [InlineKeyboardButton("🔢 Season 1", callback_data=f"later_first_{search_id}_{index}")],
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_search_{search_id}")]
+        ]
+        await edit_card(query, f"📺 *How much of {title} would you like\\?*",
+                        parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+
+    entry, created = request_queue.add(media_type, item, user_id, username, MONITOR_OPTIONS.get(option))
+    request_manager.active_searches.pop(search_id, None)
+
+    seasons = f" \\({escape_md(SEASON_LABELS[entry['monitor_option']])}\\)" if entry["monitor_option"] else ""
+    wake = escape_md(next_scheduled_wake(datetime.now(MELBOURNE_TZ)).strftime("%A %H:%M"))
+    intro = f"🕓 *{title}*{seasons} is saved\\!" if created else f"👥 *{title}*{seasons} is already saved, and you're on the list\\."
+    await edit_card(
+        query,
+        f"{intro}\n\nI'll add it when the server is next on and tag you here\\. "
+        f"It's scheduled to wake {wake}, or anyone can use /on sooner\\.",
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+            "↩️ Undo", callback_data=f"unsave_{media_type}_{item['id']}")]])
+    )
+
+
+async def handle_unsave(query, callback_data):
+    """Undo a saved request"""
+    _, media_type, tmdb_id = callback_data.split("_")
+    entry = request_queue.find(media_type, int(tmdb_id))
+    if not entry:
+        await answer_callback_once(query, "This request isn't waiting any more.", show_alert=True)
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+    if not any(u["user_id"] == query.from_user.id for u in entry["users"]):
+        await answer_callback_once(query, "❌ This is not your request.", show_alert=True)
+        return
+    request_queue.remove_user(entry, query.from_user.id)
+    await edit_card(query, f"↩️ *{escape_md(item_title(entry['item']))}* won't be added for you\\.", parse_mode=ParseMode.MARKDOWN_V2)
+
 
 async def handle_add_movie(query, callback_data):
     """Handle adding movie to Radarr"""
@@ -638,11 +625,8 @@ async def handle_add_movie(query, callback_data):
     # Check if already on Plex before adding
     on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie")
     if on_plex is None:
-        plex_err = "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\."
-        if query.message.photo:
-            await query.edit_message_caption(caption=plex_err, parse_mode=ParseMode.MARKDOWN_V2)
-        else:
-            await query.edit_message_text(plex_err, parse_mode=ParseMode.MARKDOWN_V2)
+        text, keyboard, _ = request_manager.build_offline_card(search_id, index)
+        await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
         return
     if on_plex:
         msg = f"✅ *{escape_md(title)}* is already available on Plex\\!\n\n🍿 You can watch it right now\\!"
@@ -791,11 +775,8 @@ async def handle_add_tv(query, callback_data):
     # Check if already on Plex before adding
     on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show")
     if on_plex is None:
-        plex_err = "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\."
-        if query.message.photo:
-            await query.edit_message_caption(caption=plex_err, parse_mode=ParseMode.MARKDOWN_V2)
-        else:
-            await query.edit_message_text(plex_err, parse_mode=ParseMode.MARKDOWN_V2)
+        text, keyboard, _ = request_manager.build_offline_card(search_id, index)
+        await edit_card(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
         return
     if on_plex:
         msg = f"✅ *{escape_md(name)}* is already available on Plex\\!\n\n🍿 You can watch it right now\\!"
@@ -959,13 +940,7 @@ async def handle_season_selection(query, callback_data):
     option = parts[2]  # "all", "latest", or "first"
     search_id = "_".join(parts[3:])
 
-    # Map to Sonarr monitor options
-    monitor_map = {
-        "all": "all",
-        "latest": "latestSeason",
-        "first": "firstSeason"
-    }
-    monitor_option = monitor_map.get(option, "latestSeason")
+    monitor_option = MONITOR_OPTIONS.get(option, "latestSeason")
 
     # Get show data
     show_data = request_manager.active_searches.get(f"add_tv_{search_id}")
@@ -1054,7 +1029,7 @@ async def show_root_folder_selection(query, media_data, media_type):
     
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_search_{search_id}")])
     
-    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
+    await edit_card(query, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
 
 async def handle_root_folder_selection(query, callback_data):
     """Handle root folder selection"""
@@ -1113,7 +1088,7 @@ async def show_quality_profile_selection(query, media_data, media_type):
     
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_search_{search_id}")])
     
-    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
+    await edit_card(query, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=InlineKeyboardMarkup(keyboard))
 
 async def handle_quality_profile_selection(query, callback_data):
     """Handle quality profile selection and add media"""

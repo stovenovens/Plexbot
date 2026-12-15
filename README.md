@@ -70,6 +70,12 @@ The bot includes a Searcharr-like request system that allows anyone in the group
 - **Request Tracking** - Automatic notifications when your requested content is available
 - **Status Monitoring** - Check status of all your requests with `/myrequests`
 
+### When the Server Is Off
+- Searches still work, with two choices on each result:
+  - **⚡ Wake server now** - Wakes the server and tags you when the result is ready to add
+  - **🕓 Add it later** - Saves the request and adds it within a few minutes of the server next coming on
+- Saved requests use the folder and quality most of your library uses, and appear in `/myrequests`
+
 ### Request Workflow
 
 1. User searches: `/movie Inception` or `/series Breaking Bad`
@@ -285,10 +291,12 @@ Plexbot/
 │   ├── request_tracker.py           # Request persistence and status tracking
 │   ├── disk_space.py                # Disk space readings and low-space alerts
 │   ├── idle_shutdown.py             # Smart shutdown when the server is idle
+│   ├── request_queue.py             # Requests saved while the server is off
 │   ├── schedule.py                  # Scheduled on/off hours
 │   └── recently_added.py            # Plex content notification system
 └── data/
     ├── requests.json                # Request tracking database
+    ├── saved_requests.json          # Requests waiting for the server
     ├── disk_space.json              # Last disk reading and sent alerts
     └── notified_items.json          # Recently added notification tracking
 ```
@@ -314,6 +322,10 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.7 - Requests While the Server Is Off
+- **Wake or save** - Search results now work while the server is off, with buttons to wake the server or save the request for later
+- **Fixed folder and quality pickers** - They failed on results with a poster
 
 ### v2.6 - Smart Shutdown
 - **Smart shutdown** - Optionally turns the server off after a period with no streams, downloads or bot use, outside its scheduled hours

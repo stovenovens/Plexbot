@@ -8,6 +8,7 @@ from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 
 from utils.helpers import send_command_response, escape_md
+from utils.request_queue import request_queue, item_title, item_year
 from utils.request_tracker import request_tracker
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,8 @@ async def myrequests_command(update, context: CallbackContext):
             elif any(sub.get("user_id") == user_id for sub in req.get("subscribers", [])):
                 user_requests.append(req)
 
-        if not user_requests:
+        saved = request_queue.for_user(user_id)
+        if not user_requests and not saved:
             msg = "📋 *Your Requests*\n\n❌ You haven't made any requests yet\\.\n\nUse `/movie` or `/series` to request content\\!"
             await send_command_response(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2)
             return
@@ -68,7 +70,19 @@ async def myrequests_command(update, context: CallbackContext):
         user_requests.sort(key=lambda r: r.get("requested_at", ""), reverse=True)
 
         # Build message
-        msg = f"📋 *Your Requests* \\({len(user_requests)} total\\)\n\n"
+        msg = f"📋 *Your Requests* \\({len(user_requests) + len(saved)} total\\)\n\n"
+
+        # Saved while the server was off, not in Radarr/Sonarr yet
+        if saved:
+            msg += "*🕓 Waiting for the server*\n"
+            for entry in saved[:5]:
+                item = entry["item"]
+                msg += format_request_line({
+                    "title": item_title(item), "year": item_year(item), "media_type": entry["media_type"]
+                }) + "\n"
+            if len(saved) > 5:
+                msg += f"_\\.\\.\\. and {len(saved) - 5} more_\n"
+            msg += "\n"
 
         # Group by status
         status_groups = {

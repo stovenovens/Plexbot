@@ -105,8 +105,11 @@ async def check_active_streams():
             taut_url = TAUTILLI_URL.rstrip('/') + f"/api/v2?apikey={TAUTILLI_API_KEY}&cmd=get_activity"
             resp = await client.get(taut_url)
             resp.raise_for_status()
-            taut_data = resp.json().get("response", {}).get("data", {})
-            sessions = taut_data.get("sessions", [])
+            taut_data = resp.json().get("response", {}).get("data") or {}
+            if "sessions" not in taut_data:
+                # Tautulli answered without stream data (e.g. it lost its connection to Plex)
+                raise ValueError("Tautulli returned no stream information")
+            sessions = taut_data["sessions"]
 
             stream_count = len(sessions)
 

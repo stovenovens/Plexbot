@@ -35,6 +35,10 @@ AUTO_SHUTDOWN_HOUR = int(os.getenv("AUTO_SHUTDOWN_HOUR", "1"))
 AUTO_SHUTDOWN_MINUTE = int(os.getenv("AUTO_SHUTDOWN_MINUTE", "0"))
 AUTO_SHUTDOWN_RECHECK_MINUTES = int(os.getenv("AUTO_SHUTDOWN_RECHECK_MINUTES", "30"))
 
+# Smart shutdown: turn the server off after this many idle minutes (0 = disabled).
+# Never acts between a scheduled wake and the AUTO_SHUTDOWN time above.
+IDLE_SHUTDOWN_MINUTES = int(os.getenv("IDLE_SHUTDOWN_MINUTES", "").strip() or 0)
+
 # Alert admins when a drive has less free space than this many GB (0 = no alerts)
 DISK_ALERT_GB = float(os.getenv("DISK_ALERT_GB", "").strip() or 100)
 

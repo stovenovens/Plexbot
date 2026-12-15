@@ -35,6 +35,9 @@ AUTO_SHUTDOWN_HOUR = int(os.getenv("AUTO_SHUTDOWN_HOUR", "1"))
 AUTO_SHUTDOWN_MINUTE = int(os.getenv("AUTO_SHUTDOWN_MINUTE", "0"))
 AUTO_SHUTDOWN_RECHECK_MINUTES = int(os.getenv("AUTO_SHUTDOWN_RECHECK_MINUTES", "30"))
 
+# Alert admins when a drive has less free space than this many GB (0 = no alerts)
+DISK_ALERT_GB = float(os.getenv("DISK_ALERT_GB", "").strip() or 100)
+
 # Telegram user IDs allowed to run /off and admin commands
 OFF_USER_IDS = {int(uid) for uid in os.getenv("OFF_USER_IDS", "").split(",") if uid.strip()}
 

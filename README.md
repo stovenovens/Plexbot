@@ -43,6 +43,7 @@ A Claude Vibe Coded comprehensive Telegram bot for managing and monitoring a Ple
 - `/off` - Shutdown server (authorized users)
 - `/status` - Check server status
 - `/remotecheck` - Check if Plex is accessible to outside users
+- `/disk` - Show free space per drive (shows the last reading if the server is off)
 
 ### Admin Commands
 - `/debug` - Show bot configuration
@@ -175,6 +176,7 @@ The Docker setup uses `network_mode: host` so that Wake-on-LAN broadcast packets
 
 ### Notifications
 - `SILENT_NOTIFICATIONS` - Disable notification sounds (default: true)
+- `DISK_ALERT_GB` - Alert admins when a drive has less than this many GB free (default: 100, `0` turns alerts off)
 
 See `.env.example` for all available configuration options.
 
@@ -197,6 +199,11 @@ See `.env.example` for all available configuration options.
 - **Tautulli Integration** - Monitors Plex for newly added content every 5 minutes
 - **Smart Filtering** - Skips content added via user requests (they already get notified)
 - **Duplicate Prevention** - Tracks notified items to avoid repeat notifications
+
+### Disk Space Alerts
+- **Hourly check** - Reads free space from Radarr/Sonarr while the server is on
+- **Low and critical alerts** - One alert below `DISK_ALERT_GB` (or 10% free on smaller drives), and another at a quarter of that
+- **Sent to admins by DM** - Each admin in `OFF_USER_IDS` must open a private chat with the bot and press Start once, otherwise they're tagged in the group instead
 
 ### Other
 - **Silent notifications** - Configurable notification sounds
@@ -269,9 +276,11 @@ Plexbot/
 │   ├── logging_setup.py             # Session-based logging
 │   ├── server_status.py             # Server monitoring and wake functions
 │   ├── request_tracker.py           # Request persistence and status tracking
+│   ├── disk_space.py                # Disk space readings and low-space alerts
 │   └── recently_added.py            # Plex content notification system
 └── data/
     ├── requests.json                # Request tracking database
+    ├── disk_space.json              # Last disk reading and sent alerts
     └── notified_items.json          # Recently added notification tracking
 ```
 
@@ -296,6 +305,10 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.5 - Disk Space
+- **`/disk` command** - Shows free space on each drive Radarr/Sonarr can see, including the last reading while the server is off
+- **Low disk space alerts** - Admins are alerted when a drive runs low, and again if it becomes critical
 
 ### v2.4 - Download Failure Alerts
 - **No releases found notification** - If a request has been pending for 4+ hours with no file and nothing in the download queue, the requester is automatically notified so they're not left waiting in silence

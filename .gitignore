@@ -35,3 +35,6 @@ Thumbs.db
 
 # Service files
 *.service
+
+# Bot runtime state
+data/disk_space.json

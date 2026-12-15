@@ -12,13 +12,12 @@ from typing import Dict, List, Optional, Tuple
 
 from httpx import AsyncClient
 from telegram import Bot
-from telegram.constants import ParseMode
 
 from config import (
     RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY,
-    OFF_USER_IDS, DISK_ALERT_GB, MELBOURNE_TZ
+    DISK_ALERT_GB, MELBOURNE_TZ
 )
-from utils.helpers import escape_md, send_to_bot_topic
+from utils.helpers import escape_md, send_admin_alert
 
 logger = logging.getLogger(__name__)
 
@@ -174,28 +173,6 @@ def format_drive(drive: Dict) -> str:
     )
 
 
-async def _send_admin_alert(bot: Bot, message: str) -> bool:
-    """
-    DM every admin. Telegram blocks DMs to anyone who hasn't started a private
-    chat with the bot, so admins who can't be reached are tagged in the group.
-    """
-    unreachable = []
-    for user_id in OFF_USER_IDS:
-        try:
-            await bot.send_message(chat_id=user_id, text=message, parse_mode=ParseMode.MARKDOWN_V2)
-        except Exception as e:
-            logger.warning("⚠️ Couldn't DM admin %s about disk space: %s", user_id, e)
-            unreachable.append(user_id)
-
-    if OFF_USER_IDS and not unreachable:
-        return True
-    mentions = " ".join(f"[admin](tg://user?id={uid})" for uid in unreachable)
-    sent_to_group = await send_to_bot_topic(
-        bot, f"{mentions} {message}".strip(), parse_mode=ParseMode.MARKDOWN_V2, silent=False
-    )
-    return sent_to_group or len(unreachable) < len(OFF_USER_IDS)
-
-
 async def check_disk_space(bot: Bot):
     """
     Scheduled check. Alerts once when a drive gets low and once more when it
@@ -228,7 +205,7 @@ async def check_disk_space(bot: Bot):
         title = "🚨 *Disk space critical*" if critical else "⚠️ *Disk space getting low*"
         body = "\n\n".join(format_drive(drive) for drive, _ in to_alert)
         message = f"{title}\n\n{body}\n\nDownloads will start failing if a drive fills up\\."
-        if await _send_admin_alert(bot, message):
+        if await send_admin_alert(bot, message):
             for drive, level in to_alert:
                 for path in drive["paths"]:
                     alerted[path] = level

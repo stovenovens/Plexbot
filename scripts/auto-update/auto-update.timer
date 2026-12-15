@@ -1,0 +1,9 @@
+[Unit]
+Description=Try daily updates after boot and every hour until done
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+
+[Install]
+WantedBy=timers.target

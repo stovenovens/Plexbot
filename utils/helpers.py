@@ -9,7 +9,7 @@ from telegram.error import BadRequest, NetworkError
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import Bot
-from config import GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS
+from config import GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS, OFF_USER_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +150,32 @@ async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None
         except Exception as fallback_error:
             logger.error("❌ Failed to send message even as fallback: %s", fallback_error)
             return False
+
+async def send_admin_alert(bot: Bot, message: str, silent: bool = False) -> bool:
+    """
+    DM every admin a MarkdownV2 message. Returns True if it was delivered.
+
+    Telegram blocks DMs to anyone who hasn't started a private chat with the bot, so
+    if an admin can't be reached it goes to the group, tagging them unless it's silent.
+    """
+    unreachable = []
+    for user_id in OFF_USER_IDS:
+        try:
+            await bot.send_message(
+                chat_id=user_id, text=message, parse_mode=ParseMode.MARKDOWN_V2, disable_notification=silent
+            )
+        except Exception as e:
+            logger.warning("⚠️ Couldn't DM admin %s: %s", user_id, e)
+            unreachable.append(user_id)
+
+    if OFF_USER_IDS and not unreachable:
+        return True
+    mentions = "" if silent else " ".join(f"[admin](tg://user?id={uid})" for uid in unreachable)
+    sent_to_group = await send_to_bot_topic(
+        bot, f"{mentions} {message}".strip(), parse_mode=ParseMode.MARKDOWN_V2, silent=silent
+    )
+    return sent_to_group or len(unreachable) < len(OFF_USER_IDS)
+
 
 # --- Callback query helpers ---
 # Telegram only accepts one answer per button press. Handlers answer through

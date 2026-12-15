@@ -44,6 +44,7 @@ A Claude Vibe Coded comprehensive Telegram bot for managing and monitoring a Ple
 - `/status` - Check server status
 - `/remotecheck` - Check if Plex is accessible to outside users
 - `/disk` - Show free space per drive (shows the last reading if the server is off)
+- `/updates` - Show the last daily updates on each machine (authorized users)
 
 ### Admin Commands
 - `/debug` - Show bot configuration
@@ -140,6 +141,28 @@ docker compose pull && docker compose up -d
 
 Today's log is `logs/bot.log`. Previous days are kept for 30 days as `logs/bot-YYYY-MM-DD.log`.
 
+### Automatic Daily Updates (Optional)
+
+`scripts/auto-update` keeps a machine's apt packages and Docker Compose containers up to date. Install it on both the Plex server and the Raspberry Pi. From this repository, with your own user and address:
+
+```bash
+scp -r scripts/auto-update user@192.168.1.10:
+ssh -t user@192.168.1.10 sudo bash auto-update/install.sh
+```
+
+It runs once a day: from 4 AM on a machine that is always on, or about 5 minutes after start-up on one that was off. It waits while anyone is streaming if you give it your Tautulli details, and retries hourly if something fails.
+
+```bash
+sudo auto-update --check      # What is covered, and what is skipped and why
+sudo auto-update --now        # Update now
+journalctl -u auto-update     # What happened
+sudo systemctl disable --now auto-update.timer   # Turn it off
+```
+
+Settings are in `/etc/auto-update.conf`. Containers pinned to a version (such as `postgres:15.3`) stay on it, and containers not started by Docker Compose on that machine are skipped.
+
+Plexbot messages admins when a machine updates or has a problem, and `/updates` shows the latest from each. It reads the server's report using the SSH settings that `/off` uses, and the report of the machine it runs on through the `/var/lib/auto-update` line in `docker-compose.yml`. To get a newer version of the script, copy and install it again; your settings are kept.
+
 ### Data Persistence
 
 Request tracking data is stored in the `data/` directory, which is mounted as a volume. Your data persists across container restarts and updates.
@@ -220,6 +243,11 @@ See `.env.example` for all available configuration options.
 - **Low and critical alerts** - One alert below `DISK_ALERT_GB` (or 10% free on smaller drives), and another at a quarter of that
 - **Sent to admins by DM** - Each admin in `OFF_USER_IDS` must open a private chat with the bot and press Start once, otherwise they're tagged in the group instead
 
+### Daily Update Messages
+- **Sent to admins by DM** - What was updated on each machine, at most once per run
+- **Problems** - One alert when updates start failing and one when they work again
+- **Needs** `scripts/auto-update` on each machine, see [Automatic Daily Updates](#automatic-daily-updates-optional)
+
 ### Other
 - **Silent notifications** - Configurable notification sounds
 
@@ -294,11 +322,15 @@ Plexbot/
 │   ├── disk_space.py                # Disk space readings and low-space alerts
 │   ├── idle_shutdown.py             # Smart shutdown when the server is idle
 │   ├── request_queue.py             # Requests saved while the server is off
+│   ├── update_reports.py            # Daily update reports and messages
 │   ├── schedule.py                  # Scheduled on/off hours
 │   └── recently_added.py            # Plex content notification system
+├── scripts/
+│   └── auto-update/                 # Daily apt and Docker updates, installed on each machine
 └── data/
     ├── requests.json                # Request tracking database
     ├── saved_requests.json          # Requests waiting for the server
+    ├── update_reports.json          # Last update report from each machine
     ├── disk_space.json              # Last disk reading and sent alerts
     └── notified_items.json          # Recently added notification tracking
 ```
@@ -324,6 +356,10 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.8 - Daily Updates
+- **Automatic updates** - `scripts/auto-update` updates apt packages and Docker Compose containers daily, waiting while anyone is streaming
+- **`/updates` command** - Shows what was last updated on each machine, and admins are messaged about updates and problems
 
 ### v2.7 - Requests While the Server Is Off
 - **Wake or save** - Search results now work while the server is off, with buttons to wake the server or save the request for later

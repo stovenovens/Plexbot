@@ -132,7 +132,8 @@ def parse_query_qualifiers(query: str) -> dict:
     Strip network/country/year hints from a search query.
 
     Returns:
-        clean_query         – what to send to TMDB (qualifiers removed)
+        title_query         – the query with only the year removed
+        clean_query         – title_query with network/country hints removed too
         preferred_countries – ISO codes inferred from network/country hints
         year                – 4-digit year if found, else None
     """
@@ -145,6 +146,7 @@ def parse_query_qualifiers(query: str) -> dict:
     if m:
         year = int(m.group())
         clean = (clean[:m.start()] + clean[m.end():]).strip()
+    title_query = " ".join(clean.split()) or query
 
     # Network qualifiers – longest match first
     for keyword in sorted(NETWORK_QUALIFIERS, key=len, reverse=True):
@@ -161,27 +163,51 @@ def parse_query_qualifiers(query: str) -> dict:
             break
 
     clean = " ".join(clean.split())
+    if clean in ("", "the", "a", "an"):
+        # Nothing searchable left, so the "hint" was the title itself ("The Fox")
+        clean = title_query
+        preferred_countries.clear()
     return {
-        "clean_query": clean if clean else query,
+        "title_query": title_query,
+        "clean_query": clean,
         "preferred_countries": list(preferred_countries),
         "year": year,
     }
 
 
-def rank_results(results: list, original_query: str, preferred_countries: list, year: int | None) -> list:
+def has_title_match(results: list, query: str) -> bool:
+    """True if any result's title contains every word of the query"""
+    def words(text):
+        return set(re.findall(r"\w+", (text or "").lower().replace("'", "").replace("’", "")))
+
+    wanted = words(query)
+    return bool(wanted) and any(
+        wanted <= words(r.get(key))
+        for r in results
+        for key in ("title", "name", "original_title", "original_name")
+    )
+
+
+def rank_results(results: list, original_query: str, preferred_countries: list, year: int | None,
+                 raw_query: str = "") -> list:
     """
     Score and re-rank TMDB results using:
       - rapidfuzz title similarity (handles typos & word-order differences)
       - origin_country match bonus
       - release year proximity bonus
+      - raw_query as typed, so a title that contains a year ("Blade Runner 2049") wins
 
     TMDB's own ranking is preserved for equal scores (stable sort).
     """
     query_lower = original_query.lower()
+    raw_lower = raw_query.lower().strip()
 
     def score(show):
         title = (show.get("name") or show.get("title") or "").lower()
         original_title = (show.get("original_name") or show.get("original_title") or "").lower()
+
+        if year is not None and raw_lower in (title, original_title):
+            return 1000  # The "year" was part of the title
 
         # Best of regular title vs original title
         similarity = max(
@@ -352,87 +378,57 @@ class RequestManager:
             logger.error("❌ TMDB TV search failed: %s", e)
             return None, str(e)
 
-    async def smart_search_tv(self, raw_query: str) -> tuple[list, str | None, str]:
-        """
-        Search for TV series with qualifier stripping, fallback chain, and re-ranking.
+    async def smart_search_tv(self, raw_query: str) -> tuple[list, str | None, str, list]:
+        """Smart search for TV series, see _smart_search"""
+        return await self._smart_search(raw_query, self.search_tmdb_tv, "📺 TV")
 
-        Returns (results, error, effective_query_used)
-        effective_query_used is shown to the user so they know what was actually searched.
+    async def smart_search_movie(self, raw_query: str) -> tuple[list, str | None, str, list]:
+        """Smart search for movies, see _smart_search"""
+        return await self._smart_search(raw_query, self.search_tmdb_movie, "🎬 Movie")
+
+    async def _smart_search(self, raw_query: str, search, label: str) -> tuple[list, str | None, str, list]:
+        """
+        Search with qualifier stripping, fallback chain, and re-ranking.
+
+        Words like "fox", "max" or "italian" can be a network/country hint or part
+        of the title ("The Fox", "Mad Max", "The Italian Job"). The full title is
+        tried first, and they only count as hints if no title contains them.
+
+        Returns (results, error, effective_query_used, preferred_countries)
+        The last two are shown to the user so they know what was actually searched.
         """
         parsed = parse_query_qualifiers(raw_query)
+        title = parsed["title_query"]
         clean = parsed["clean_query"]
-        preferred_countries = parsed["preferred_countries"]
         year = parsed["year"]
+
+        if clean != title:
+            results, error = await search(title)
+            if error:
+                return [], error, title, []
+            if has_title_match(results, title):
+                logger.info("%s search succeeded with full title '%s' (raw: '%s')", label, title, raw_query)
+                return rank_results(results, title, [], year, raw_query), None, title, []
+            logger.info("%s search found no title matching '%s', treating extra words as hints", label, title)
 
         # Build the fallback chain (deduplicated, preserving order)
         candidates: list[str] = []
-        spell_corrected = spell_correct_query(clean)
-        for q in [clean, raw_query, _ARTICLES.sub("", clean).strip(), spell_corrected]:
-            if not q:
-                continue
-            q = q.strip()
+        for q in [clean, raw_query, _ARTICLES.sub("", clean).strip(), spell_correct_query(clean)]:
+            q = (q or "").strip()
             if q and q not in candidates:
                 candidates.append(q)
 
-        results = []
-        used_query = clean
-        last_error = None
-
         for attempt in candidates:
-            results, last_error = await self.search_tmdb_tv(attempt)
-            if last_error:
-                return [], last_error, attempt
+            results, error = await search(attempt)
+            if error:
+                return [], error, attempt, []
             if results:
-                used_query = attempt
-                logger.info("📺 TV search succeeded with query '%s' (raw: '%s')", attempt, raw_query)
-                break
-            logger.info("📺 TV search returned no results for '%s', trying next fallback", attempt)
+                logger.info("%s search succeeded with query '%s' (raw: '%s')", label, attempt, raw_query)
+                countries = parsed["preferred_countries"]
+                return rank_results(results, clean, countries, year, raw_query), None, attempt, countries
+            logger.info("%s search returned no results for '%s', trying next fallback", label, attempt)
 
-        if not results:
-            return [], None, raw_query
-
-        ranked = rank_results(results, clean, preferred_countries, year)
-        return ranked, None, used_query
-
-    async def smart_search_movie(self, raw_query: str) -> tuple[list, str | None, str]:
-        """
-        Search for movies with qualifier stripping, fallback chain, and re-ranking.
-
-        Returns (results, error, effective_query_used)
-        """
-        parsed = parse_query_qualifiers(raw_query)
-        clean = parsed["clean_query"]
-        preferred_countries = parsed["preferred_countries"]
-        year = parsed["year"]
-
-        candidates: list[str] = []
-        spell_corrected = spell_correct_query(clean)
-        for q in [clean, raw_query, _ARTICLES.sub("", clean).strip(), spell_corrected]:
-            if not q:
-                continue
-            q = q.strip()
-            if q and q not in candidates:
-                candidates.append(q)
-
-        results = []
-        used_query = clean
-        last_error = None
-
-        for attempt in candidates:
-            results, last_error = await self.search_tmdb_movie(attempt)
-            if last_error:
-                return [], last_error, attempt
-            if results:
-                used_query = attempt
-                logger.info("🎬 Movie search succeeded with query '%s' (raw: '%s')", attempt, raw_query)
-                break
-            logger.info("🎬 Movie search returned no results for '%s', trying next fallback", attempt)
-
-        if not results:
-            return [], None, raw_query
-
-        ranked = rank_results(results, clean, preferred_countries, year)
-        return ranked, None, used_query
+        return [], None, raw_query, []
 
     async def get_radarr_root_folders(self):
         """Get available root folders from Radarr"""
@@ -1198,7 +1194,7 @@ async def movie_command(update, context: CallbackContext):
     try:
         await send_command_response(update, context, escape_search_message(f"movie: {query}"), parse_mode=ParseMode.MARKDOWN_V2)
 
-        results, error, used_query = await request_manager.smart_search_movie(query)
+        results, error, used_query, countries = await request_manager.smart_search_movie(query)
 
         if error:
             await send_command_response(update, context, f"❌ Search failed: {escape_md(error)}", parse_mode=ParseMode.MARKDOWN_V2)
@@ -1212,8 +1208,7 @@ async def movie_command(update, context: CallbackContext):
             logger.info("🎬 Movie search used fallback query '%s' for raw '%s'", used_query, query)
 
         # Build search transparency note
-        parsed = parse_query_qualifiers(query)
-        search_note = build_search_note(query, used_query, parsed["preferred_countries"])
+        search_note = build_search_note(query, used_query, countries)
 
         # Store search results
         search_id = f"movie_{user.id}_{int(datetime.now().timestamp())}"
@@ -1254,7 +1249,7 @@ async def series_command(update, context: CallbackContext):
     try:
         await send_command_response(update, context, escape_search_message(f"TV series: {query}"), parse_mode=ParseMode.MARKDOWN_V2)
 
-        results, error, used_query = await request_manager.smart_search_tv(query)
+        results, error, used_query, countries = await request_manager.smart_search_tv(query)
 
         if error:
             await send_command_response(update, context, f"❌ Search failed: {escape_md(error)}", parse_mode=ParseMode.MARKDOWN_V2)
@@ -1268,8 +1263,7 @@ async def series_command(update, context: CallbackContext):
             logger.info("📺 TV search used fallback query '%s' for raw '%s'", used_query, query)
 
         # Build search transparency note
-        parsed = parse_query_qualifiers(query)
-        search_note = build_search_note(query, used_query, parsed["preferred_countries"])
+        search_note = build_search_note(query, used_query, countries)
 
         # Store search results
         search_id = f"tv_{user.id}_{int(datetime.now().timestamp())}"

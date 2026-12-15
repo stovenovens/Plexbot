@@ -3,13 +3,18 @@ Helper functions and utilities
 Shared functionality used across the bot
 """
 
+import asyncio
 import logging
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import Bot
 from config import GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS
 
 logger = logging.getLogger(__name__)
+
+# Seconds to wait before each retry when Telegram can't be reached
+TOPIC_RETRY_DELAYS = (2, 5)
 
 def is_bot_topic(update) -> bool:
     """Check if message is from the bot topic"""
@@ -112,13 +117,22 @@ async def send_to_bot_topic(bot: Bot, message: str, parse_mode=None, silent=None
         silent = SILENT_NOTIFICATIONS
         
     try:
-        await bot.send_message(
-            chat_id=GROUP_CHAT_ID,
-            text=message,
-            message_thread_id=BOT_TOPIC_ID,
-            parse_mode=parse_mode,
-            disable_notification=silent  # Make notifications silent
-        )
+        for delay in (*TOPIC_RETRY_DELAYS, None):
+            try:
+                await bot.send_message(
+                    chat_id=GROUP_CHAT_ID,
+                    text=message,
+                    message_thread_id=BOT_TOPIC_ID,
+                    parse_mode=parse_mode,
+                    disable_notification=silent  # Make notifications silent
+                )
+                break
+            except NetworkError as e:
+                # BadRequest is a NetworkError too, but retrying can't fix a rejected message
+                if delay is None or isinstance(e, BadRequest):
+                    raise
+                logger.warning("⚠️ Couldn't reach Telegram, retrying bot topic in %ds: %s", delay, e)
+                await asyncio.sleep(delay)
         logger.info("✅ Message sent to bot topic successfully (silent: %s)", silent)
         return True
     except Exception as e:

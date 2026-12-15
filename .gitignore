@@ -38,3 +38,4 @@ Thumbs.db
 
 # Bot runtime state
 data/disk_space.json
+data/saved_requests.json

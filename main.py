@@ -105,6 +105,18 @@ async def on_startup(app):
     logger.info("📬 Request tracking enabled - checking every 15 minutes")
 
 
+    # Add requests saved while the server was off, soon after it comes back on
+    from utils.request_queue import process_saved_requests
+    scheduler.add_job(
+        process_saved_requests,
+        'interval',
+        minutes=2,
+        args=[app.bot],
+        id='process_saved_requests',
+        misfire_grace_time=60,
+        coalesce=True
+    )
+
     # Purge stale search sessions every 10 minutes (TTL = 30 minutes)
     from commands.request_commands import request_manager
     async def purge_stale_searches_job(bot):

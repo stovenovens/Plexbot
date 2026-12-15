@@ -246,6 +246,7 @@ async def info_command(update, context: CallbackContext):
         msg += "\\- Season selection \\(All, Latest, or Season 1\\)\n"
         msg += "\\- Add more episodes/seasons to existing shows\n"
         msg += "\\- Support for multiple root folders/quality profiles\n"
+        msg += "\\- Request while the server is off: wake it, or save it for later\n"
         msg += "\\- Request tracking with automatic notifications\n"
         msg += "\\- Status updates every 15 minutes\n\n"
         

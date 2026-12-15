@@ -4,6 +4,7 @@ Handles movie and TV series requests via TMDB search with Sonarr/Radarr integrat
 Similar to Searcharr but simplified for group chat use without authentication
 """
 
+import asyncio
 import re
 import logging
 from datetime import datetime
@@ -20,7 +21,7 @@ _spell = SpellChecker()
 from config import (
     TMDB_BEARER_TOKEN, SONARR_URL, SONARR_API_KEY, RADARR_URL, RADARR_API_KEY,
     MELBOURNE_TZ, GROUP_CHAT_ID, BOT_TOPIC_ID, SILENT_NOTIFICATIONS,
-    TAUTILLI_URL, TAUTILLI_API_KEY
+    TAUTILLI_URL, TAUTILLI_API_KEY, PLEX_SERVER_IP
 )
 from utils.helpers import send_command_response, escape_md
 
@@ -1018,6 +1019,123 @@ class RequestManager:
 
         return InlineKeyboardMarkup(keyboard)
 
+    def create_offline_keyboard(self, search_id: str, index: int, total: int):
+        """Buttons for a result shown while the server is off"""
+        media_type = self.active_searches[search_id]["type"]
+        keyboard = []
+        nav_row = []
+        if index > 0:
+            nav_row.append(InlineKeyboardButton("◀️ Previous", callback_data=f"{media_type}_nav_{search_id}_{index-1}"))
+        if index < total - 1:
+            nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"{media_type}_nav_{search_id}_{index+1}"))
+        if nav_row:
+            keyboard.append(nav_row)
+        keyboard.append([InlineKeyboardButton("⚡ Wake server now", callback_data=f"wake_server_{search_id}_{index}")])
+        keyboard.append([InlineKeyboardButton("🕓 Add it later", callback_data=f"later_add_{search_id}_{index}")])
+        keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_search_{search_id}")])
+        return InlineKeyboardMarkup(keyboard)
+
+    async def services_reachable(self, media_type: str) -> bool:
+        """
+        Quick check that Tautulli and Radarr/Sonarr answer at all. Done first because
+        the full library checks take up to a minute to give up on a sleeping server.
+        """
+        urls = [TAUTILLI_URL]
+        if media_type == "movie" and RADARR_URL and RADARR_API_KEY:
+            urls.append(f"{RADARR_URL.rstrip('/')}/ping")
+        elif media_type == "tv" and SONARR_URL and SONARR_API_KEY:
+            urls.append(f"{SONARR_URL.rstrip('/')}/ping")
+
+        async def responds(client, url):
+            try:
+                await client.get(url)
+                return True
+            except Exception:
+                return False
+
+        async with AsyncClient(timeout=4.0) as client:
+            return all(await asyncio.gather(*(responds(client, url) for url in urls)))
+
+    async def server_ready(self, media_type: str) -> bool:
+        """
+        True once everything a request needs is up, including Plex itself: while
+        Plex is still starting, library checks wrongly report "not on Plex".
+        """
+        from utils.server_status import check_server_status
+
+        if not await self.services_reachable(media_type):
+            return False
+        if not PLEX_SERVER_IP:
+            return True
+        is_online, _ = await check_server_status()
+        return is_online
+
+    def build_offline_card(self, search_id: str, index: int):
+        """Result card for when the server is off: (text, keyboard, poster_url)"""
+        search = self.active_searches[search_id]
+        results = search["results"]
+        format_result = self.format_movie_result if search["type"] == "movie" else self.format_tv_result
+        text = format_result(results[index], index, len(results), search_note=search.get("search_note"))
+        text += "\n\n💤 *The server is asleep\\.* Wake it now, or save this and it'll be added when the server is next on\\."
+        return text, self.create_offline_keyboard(search_id, index, len(results)), self.get_poster_url(results[index].get("poster_path"))
+
+    async def build_result_card(self, search_id: str, index: int):
+        """
+        Check Plex and Radarr/Sonarr for one search result and build its card.
+        Returns (text, keyboard, poster_url).
+        """
+        search = self.active_searches[search_id]
+        media_type, results = search["type"], search["results"]
+        item, total, note = results[index], len(results), search.get("search_note")
+        tmdb_id = item.get("id")
+        year = None
+        try:
+            year = int((item.get("release_date") or item.get("first_air_date") or "")[:4])
+        except ValueError:
+            pass
+
+        if not await self.services_reachable(media_type):
+            return self.build_offline_card(search_id, index)
+
+        if media_type == "movie":
+            # Plex first (most authoritative - content is actually available), then Radarr
+            on_plex, _ = await self.check_exists_in_plex(item.get("title", ""), year, "movie")
+            if on_plex is None:
+                return self.build_offline_card(search_id, index)
+            in_radarr = False
+            if tmdb_id and not on_plex:
+                in_radarr, _ = await self.check_movie_exists_in_radarr(tmdb_id)
+            text = self.format_movie_result(item, index, total, search_note=note)
+            keyboard = self.create_movie_keyboard(
+                item, index, total, search_id, already_in_radarr=in_radarr, already_on_plex=on_plex
+            )
+        else:
+            # Sonarr first (requires TVDB ID lookup from TMDB)
+            in_sonarr, partial_seasons = False, []
+            tvdb_id = await self.get_tvdb_id_from_tmdb(tmdb_id) if tmdb_id else None
+            if tvdb_id:
+                exists, series_data = await self.check_series_exists_in_sonarr(tvdb_id)
+                if exists and series_data:
+                    is_partial, tracked = self.get_sonarr_season_coverage(series_data)
+                    if is_partial:
+                        partial_seasons = tracked
+                    else:
+                        in_sonarr = True
+            # Only check Plex if not in Sonarr at all
+            # (user cleans up Sonarr after download but keeps content on Plex)
+            on_plex = False
+            if not in_sonarr and not partial_seasons:
+                on_plex, _ = await self.check_exists_in_plex(item.get("name", ""), year, "show")
+                if on_plex is None:
+                    return self.build_offline_card(search_id, index)
+            text = self.format_tv_result(item, index, total, search_note=note)
+            keyboard = self.create_tv_keyboard(
+                item, index, total, search_id, already_in_sonarr=in_sonarr,
+                already_on_plex=on_plex, sonarr_partial_seasons=partial_seasons
+            )
+
+        return text, keyboard, self.get_poster_url(item.get("poster_path"))
+
 # Global request manager instance
 request_manager = RequestManager()
 
@@ -1109,41 +1227,8 @@ async def movie_command(update, context: CallbackContext):
             "search_note": search_note,
         }
 
-        # Check if first result already exists
-        first_movie = results[0]
-        tmdb_id = first_movie.get("id")
-        title = first_movie.get("title", "")
-        year = None
-        if first_movie.get("release_date"):
-            try:
-                year = int(first_movie["release_date"][:4])
-            except (ValueError, IndexError):
-                pass
-
-        # Check Plex first (most authoritative - content is actually available)
-        on_plex, _ = await request_manager.check_exists_in_plex(title, year, "movie")
-        if on_plex is None:
-            await send_command_response(
-                update, context,
-                "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\.",
-                parse_mode=ParseMode.MARKDOWN_V2
-            )
-            return
-        already_on_plex = on_plex
-
-        # Then check Radarr (content is being managed/downloaded)
-        already_in_radarr = False
-        if tmdb_id and not already_on_plex:
-            exists, _ = await request_manager.check_movie_exists_in_radarr(tmdb_id)
-            already_in_radarr = exists
-
-        # Format and send first result
-        msg = request_manager.format_movie_result(first_movie, 0, len(results), search_note=search_note)
-        keyboard = request_manager.create_movie_keyboard(
-            first_movie, 0, len(results), search_id,
-            already_in_radarr=already_in_radarr, already_on_plex=already_on_plex
-        )
-        poster_url = request_manager.get_poster_url(first_movie.get("poster_path"))
+        # Check the first result against Plex and Radarr/Sonarr, then show it
+        msg, keyboard, poster_url = await request_manager.build_result_card(search_id, 0)
 
         sent = await send_command_response_with_markup(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard, photo_url=poster_url)
         if sent:
@@ -1198,53 +1283,8 @@ async def series_command(update, context: CallbackContext):
             "search_note": search_note,
         }
 
-        # Check if first result already exists
-        first_show = results[0]
-        name = first_show.get("name", "")
-        year = None
-        if first_show.get("first_air_date"):
-            try:
-                year = int(first_show["first_air_date"][:4])
-            except (ValueError, IndexError):
-                pass
-
-        # Check Sonarr first (requires TVDB ID lookup from TMDB)
-        already_in_sonarr = False
-        sonarr_partial_seasons: list[int] = []
-        tmdb_id = first_show.get("id")
-        if tmdb_id:
-            tvdb_id = await request_manager.get_tvdb_id_from_tmdb(tmdb_id)
-            if tvdb_id:
-                exists, series_data = await request_manager.check_series_exists_in_sonarr(tvdb_id)
-                if exists and series_data:
-                    is_partial, tracked = request_manager.get_sonarr_season_coverage(series_data)
-                    if is_partial:
-                        sonarr_partial_seasons = tracked   # show which seasons are tracked
-                    else:
-                        already_in_sonarr = True           # fully tracked, normal status
-
-        # Only check Plex if not in Sonarr at all
-        # (user cleans up Sonarr after download but keeps content on Plex)
-        already_on_plex = False
-        if not already_in_sonarr and not sonarr_partial_seasons:
-            on_plex, _ = await request_manager.check_exists_in_plex(name, year, "show")
-            if on_plex is None:
-                await send_command_response(
-                    update, context,
-                    "❌ *Plex server is unavailable*\\.\n\nPlease use `/on` to wake up the server, then try again\\.",
-                    parse_mode=ParseMode.MARKDOWN_V2
-                )
-                return
-            already_on_plex = on_plex
-
-        # Format and send first result
-        msg = request_manager.format_tv_result(first_show, 0, len(results), search_note=search_note)
-        keyboard = request_manager.create_tv_keyboard(
-            first_show, 0, len(results), search_id,
-            already_in_sonarr=already_in_sonarr, already_on_plex=already_on_plex,
-            sonarr_partial_seasons=sonarr_partial_seasons,
-        )
-        poster_url = request_manager.get_poster_url(first_show.get("poster_path"))
+        # Check the first result against Plex and Radarr/Sonarr, then show it
+        msg, keyboard, poster_url = await request_manager.build_result_card(search_id, 0)
 
         sent = await send_command_response_with_markup(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard, photo_url=poster_url)
         if sent:

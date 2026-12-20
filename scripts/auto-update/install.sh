@@ -42,7 +42,12 @@ fi
 # Plexbot reads the report in here
 install -d -m 755 /var/lib/auto-update
 install -m 755 auto_update.py /usr/local/sbin/auto-update
-install -m 644 auto-update.service auto-update.timer /etc/systemd/system/
+install -m 644 auto-update.service /etc/systemd/system/
+# A minute from 5 to 54, so this machine doesn't check at the same moment as everyone else
+minute=$((RANDOM % 50 + 5))
+minute=$(printf "%02d" "$minute")
+sed "s/^OnCalendar=.*/OnCalendar=*:$minute/" auto-update.timer > /etc/systemd/system/auto-update.timer
+chmod 644 /etc/systemd/system/auto-update.timer
 # needrestart runs inside apt; if it restarted this service the two would wait on each other
 mkdir -p /etc/needrestart/conf.d
 echo '$nrconf{override_rc}{qr(^auto-update\.service$)} = 0;' > /etc/needrestart/conf.d/auto-update.conf
@@ -57,7 +62,8 @@ case "$answer" in
     [Yy]*)
         systemctl enable auto-update.timer
         systemctl restart auto-update.timer
-        echo "Daily updates are on. See what happened with: journalctl -u auto-update"
+        echo "Daily updates are on. It checks at $minute minutes past each hour."
+        echo "See what happened with: journalctl -u auto-update"
         ;;
     *) echo "Installed but not turned on. Run this again when you're ready." ;;
 esac

@@ -22,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -48,6 +49,10 @@ APT = [
     "-o", "Dpkg::Options::=--force-confold",
 ]
 
+# Seconds to wait before trying a refused image download again. ghcr.io turns
+# downloads away for a moment when too many arrive at once.
+PULL_RETRY_WAITS = (30, 90)
+
 stopping = False
 
 
@@ -72,6 +77,15 @@ def run(cmd, env=None):
         raise Stopped
     log("$ " + " ".join(cmd))
     return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def pause(seconds):
+    """Sleep, but stop early if the machine starts shutting down"""
+    end = time.monotonic() + seconds
+    while not stopping and time.monotonic() < end:
+        time.sleep(1)
+    if stopping:
+        raise Stopped
 
 
 def capture(cmd, env=None):
@@ -248,8 +262,15 @@ class Project:
     def update(self):
         env = self.environment()
         # Locally built images have nothing to pull
-        return (run(self.command("pull", "--quiet", "--ignore-buildable", *self.services), env)
-                and run(self.command("up", "-d", *self.services), env))
+        pull = self.command("pull", "--quiet", "--ignore-buildable", *self.services)
+        pulled = run(pull, env)
+        for wait in PULL_RETRY_WAITS:
+            if pulled:
+                break
+            log("Download failed, trying again in {} seconds".format(wait))
+            pause(wait)
+            pulled = run(pull, env)
+        return pulled and run(self.command("up", "-d", *self.services), env)
 
 
 def update_docker(report):

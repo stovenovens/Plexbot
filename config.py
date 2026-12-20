@@ -63,6 +63,10 @@ RADARR_API_KEY = os.getenv("RADARR_API_KEY", "")
 PLEX_MAC = os.getenv("PLEX_SERVER_MAC", "")
 PLEX_BROADCAST_IP = os.getenv("PLEX_BROADCAST_IP", "192.168.1.255")
 
+# Daily backup summary on the Plex server, read over SSH for /updates and admin messages.
+# A relative path starts from the SSH user's home folder. Ignored if the file isn't there.
+BACKUP_STATUS_FILE = os.getenv("BACKUP_STATUS_FILE", "").strip() or "Backups/backup-status.json"
+
 # SSH shutdown config
 PLEX_SSH_USER = os.getenv("PLEX_SSH_USER", "")
 PLEX_SERVER_IP = os.getenv("PLEX_SERVER_IP", "")

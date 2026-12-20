@@ -150,7 +150,7 @@ scp -r scripts/auto-update user@192.168.1.10:
 ssh -t user@192.168.1.10 sudo bash auto-update/install.sh
 ```
 
-It runs once a day: from 4 AM on a machine that is always on, or about 5 minutes after start-up on one that was off. It waits while anyone is streaming if you give it your Tautulli details, and retries hourly if something fails.
+It runs once a day: soon after 4 AM on a machine that is always on, or about 5 minutes after start-up on one that was off. It waits while anyone is streaming if you give it your Tautulli details, and retries hourly if something fails. Each machine checks at its own minute past the hour, and retries a refused image download after a short wait, because ghcr.io turns some away at the top of the hour.
 
 ```bash
 sudo auto-update --check      # What is covered, and what is skipped and why

@@ -3,7 +3,9 @@ Description=Try daily updates after boot and every hour until done
 
 [Timer]
 OnBootSec=5min
-OnCalendar=hourly
+# install.sh sets the minute, which differs per machine, to stay clear of the
+# top of the hour, when update tools everywhere hit the image registries at once
+OnCalendar=*:00
 
 [Install]
 WantedBy=timers.target

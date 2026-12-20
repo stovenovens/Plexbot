@@ -20,7 +20,7 @@ from config import (
 from utils.disk_space import fetch_disk_space, format_drive, get_last_reading
 from utils.helpers import send_command_response, escape_md
 from utils.server_status import check_server_status, shutdown_server
-from utils.update_reports import format_report, refresh_reports
+from utils.update_reports import format_backup, format_report, load_backup_state, refresh_reports
 
 logger = logging.getLogger(__name__)
 
@@ -179,17 +179,20 @@ async def disk_command(update, context: CallbackContext):
 
 
 async def updates_command(update, context: CallbackContext):
-    """Show what the last daily update did on each machine (authorized users only)"""
+    """Show what the last daily update did on each machine, and the last backup (authorized users only)"""
     if update.effective_user.id not in OFF_USER_IDS:
         return await send_command_response(update, context, "❌ Not authorized.")
 
     try:
         state = await refresh_reports()
-        if not state:
+        backup = load_backup_state().get("status")
+        now = datetime.now(MELBOURNE_TZ)
+        sections = [format_report(entry["report"], now) for _, entry in sorted(state.items())]
+        if backup:
+            sections.append(format_backup(backup, now))
+        if not sections:
             msg = "🔄 No update reports yet\\. They need the latest `scripts/auto-update` on each machine\\."
         else:
-            now = datetime.now(MELBOURNE_TZ)
-            sections = [format_report(entry["report"], now) for _, entry in sorted(state.items())]
             msg = "🔄 *Daily Updates*\n\n" + "\n\n".join(sections)
         await send_command_response(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2)
 

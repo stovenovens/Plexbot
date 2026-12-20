@@ -1,20 +1,21 @@
 """
-Daily update reports
-Reads what scripts/auto-update did on this machine and on the Plex server, and tells admins
+Daily update and backup reports
+Reads what scripts/auto-update did on this machine and on the Plex server, and the
+server's backup summary, and tells admins
 """
 
 import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import paramiko
 from telegram import Bot
 
-from config import PLEX_SERVER_IP, PLEX_SSH_USER, PLEX_SSH_PASSWORD, MELBOURNE_TZ
+from config import PLEX_SERVER_IP, PLEX_SSH_USER, PLEX_SSH_PASSWORD, MELBOURNE_TZ, BACKUP_STATUS_FILE
 from utils.helpers import escape_md, send_admin_alert
 
 logger = logging.getLogger(__name__)
@@ -31,30 +32,56 @@ CHECK_INTERVAL_MINUTES = 10
 # A machine that hasn't reported for this long is flagged in /updates
 STALE_DAYS = 3
 
+# The server's backup: its last summary, when the server was last reachable, and what admins were told
+BACKUP_STATE_FILE = Path(__file__).parent.parent / "data" / "backup_status.json"
+
+# Daily backups older than this, while the server is on, mean the backup has stopped running
+BACKUP_STALE = timedelta(hours=48)
+
 # Cut off longer lists, to keep two machines' reports within Telegram's 4096 character limit
 MAX_LIST_LENGTH = 500
 
 
-def load_state() -> Dict:
-    """{host: {"report": {...}, "seen": report time, "problems": problems last told}}"""
+def _load(path: Path) -> Dict:
     try:
-        if STATE_FILE.exists():
-            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if path.exists():
+            state = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(state, dict):
                 return state
     except Exception as e:
-        logger.error("❌ Failed to load update reports: %s", e)
+        logger.error("❌ Failed to load %s: %s", path.name, e)
     return {}
 
 
-def _save_state(state: Dict):
+def _save(path: Path, state: Dict):
     try:
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = STATE_FILE.with_suffix(".json.tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = path.with_suffix(".json.tmp")
         tmp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(tmp_file, STATE_FILE)
+        os.replace(tmp_file, path)
     except Exception as e:
-        logger.error("❌ Failed to save update reports: %s", e)
+        logger.error("❌ Failed to save %s: %s", path.name, e)
+
+
+def load_state() -> Dict:
+    """{host: {"report": {...}, "seen": report time, "problems": problems last told}}"""
+    return _load(STATE_FILE)
+
+
+def _save_state(state: Dict):
+    _save(STATE_FILE, state)
+
+
+def load_backup_state() -> Dict:
+    """{"status": {...}, "checked": last time the server was read, "seen", "problems", "stale_told"}"""
+    return _load(BACKUP_STATE_FILE)
+
+
+def _update_backup_state(**fields):
+    # Re-read first: /updates and the scheduled check both save this
+    state = load_backup_state()
+    state.update(fields)
+    _save(BACKUP_STATE_FILE, state)
 
 
 def parse_report(raw: bytes) -> Dict:
@@ -72,47 +99,90 @@ def parse_report(raw: bytes) -> Dict:
     }
 
 
-def _read_local() -> bytes:
-    with open(REPORT_FILE, "rb") as f:
-        return f.read(MAX_REPORT_BYTES)
+def parse_backup_status(raw: bytes) -> Dict:
+    data = json.loads(raw)
+    datetime.fromisoformat(data["time"])
+    return {
+        "time": data["time"],
+        "size": str(data["size"]),
+        "problems": [str(x) for x in data["problems"]],
+    }
 
 
-def _read_server() -> bytes:
+def _read_local() -> Optional[bytes]:
+    try:
+        with open(REPORT_FILE, "rb") as f:
+            return f.read(MAX_REPORT_BYTES)
+    except FileNotFoundError:
+        return None
+
+
+def _read_server() -> Dict[str, Optional[bytes]]:
+    """The server's update report and backup summary, in one login. None for a missing file."""
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         ssh.connect(PLEX_SERVER_IP, username=PLEX_SSH_USER, password=PLEX_SSH_PASSWORD, timeout=10)
+        files = {}
         with ssh.open_sftp() as sftp:
             sftp.get_channel().settimeout(10)
-            with sftp.open(REPORT_FILE, "rb") as f:
-                return f.read(MAX_REPORT_BYTES)
+            for key, path in (("update", REPORT_FILE), ("backup", BACKUP_STATUS_FILE)):
+                try:
+                    with sftp.open(path, "rb") as f:
+                        files[key] = f.read(MAX_REPORT_BYTES)
+                except FileNotFoundError:
+                    files[key] = None
+        return files
     finally:
         ssh.close()
 
 
+async def _read(name: str, read):
+    """Run a blocking read, or None if the machine can't be reached"""
+    try:
+        return await asyncio.to_thread(read)
+    except (OSError, paramiko.SSHException) as e:
+        # Usually just means the server is off
+        logger.info("💤 Couldn't read reports from %s: %s", name, e or type(e).__name__)
+        return None
+
+
+def _parsed(name: str, raw: Optional[bytes], parse):
+    if raw is None:
+        return None
+    try:
+        return parse(raw)
+    except Exception as e:
+        logger.warning("⚠️ Bad %s: %r", name, e)
+        return None
+
+
 async def refresh_reports() -> Dict:
-    """Read both machines' reports and return the state. Keeps the last report of one that's off."""
-    sources = [("this machine", _read_local)]
+    """
+    Read both machines' update reports and the server's backup summary, keeping the
+    last of each while the server is off. Returns the update reports.
+    """
+    local = await _read("this machine", _read_local)
+    server = None
     if PLEX_SERVER_IP and PLEX_SSH_USER:
-        sources.append(("the Plex server", _read_server))
+        server = await _read("the Plex server", _read_server)
 
-    reports = []
-    for name, read in sources:
-        try:
-            reports.append(parse_report(await asyncio.to_thread(read)))
-        except FileNotFoundError:
-            logger.debug("No update report on %s", name)
-        except (OSError, paramiko.SSHException) as e:
-            # Usually just means the server is off
-            logger.info("💤 Couldn't read the update report from %s: %s", name, e or type(e).__name__)
-        except Exception as e:
-            logger.warning("⚠️ Bad update report on %s: %r", name, e)
-
+    reports = [r for r in (
+        _parsed("update report on this machine", local, parse_report),
+        _parsed("update report on the Plex server", (server or {}).get("update"), parse_report),
+    ) if r]
     state = load_state()
     for report in reports:
         state.setdefault(report["host"], {})["report"] = report
     if reports:
         _save_state(state)
+
+    if server is not None:
+        fields = {"checked": datetime.now(MELBOURNE_TZ).isoformat()}
+        backup = _parsed("backup summary on the Plex server", server.get("backup"), parse_backup_status)
+        if backup:
+            fields["status"] = backup
+        _update_backup_state(**fields)
     return state
 
 
@@ -151,6 +221,65 @@ def format_report(report: Dict, now: datetime) -> str:
     return "\n".join(lines)
 
 
+def _when(iso: str) -> str:
+    return escape_md(datetime.fromisoformat(iso).astimezone(MELBOURNE_TZ).strftime("%a %d %b, %H:%M"))
+
+
+def format_backup(status: Dict, now: datetime) -> str:
+    """The backup section of /updates, in MarkdownV2"""
+    age = now - datetime.fromisoformat(status["time"])
+    stale = age >= BACKUP_STALE
+    icon = "❌" if status["problems"] else "⏳" if stale else "✅"
+    lines = [f"{icon} *Backups*", f"Last ran {_when(status['time'])}"]
+    if stale:
+        lines[-1] += f", {age.days} days ago"
+    lines.append(f"💾 {escape_md(status['size'])} kept")
+    if status["problems"]:
+        lines.append(f"⚠️ {_join(status['problems'], '; ')}")
+    return "\n".join(lines)
+
+
+async def check_backup_status(bot: Bot):
+    """
+    Tells admins about a backup problem once when it starts and once when it's fixed,
+    and once if the backup stops running while the server is on.
+    Uses what refresh_reports() last read.
+    """
+    state = load_backup_state()
+    status = state.get("status")
+    if not status:
+        return
+
+    if state.get("seen") != status["time"]:
+        told = state.get("problems", [])
+        new_problem = bool(status["problems"]) and status["problems"] != told
+        fixed = bool(told) and not status["problems"]
+        if new_problem or fixed:
+            if new_problem:
+                lines = ["❌ *Backup problem on the server*", f"⚠️ {_join(status['problems'], '; ')}",
+                         "It runs again at its usual time tomorrow\\."]
+            else:
+                lines = ["✅ *Backups working again*", f"💾 {escape_md(status['size'])} kept"]
+            if not await send_admin_alert(bot, "\n".join(lines), silent=not new_problem):
+                logger.error("❌ Backup message couldn't be delivered, will retry next check")
+                return
+        _update_backup_state(seen=status["time"], problems=status["problems"])
+
+    # Only while the server can be read: a server that's off isn't missing backups
+    now = datetime.now(MELBOURNE_TZ)
+    checked = state.get("checked")
+    server_on = checked and now - datetime.fromisoformat(checked) < timedelta(minutes=CHECK_INTERVAL_MINUTES * 2)
+    if (server_on and now - datetime.fromisoformat(status["time"]) >= BACKUP_STALE
+            and state.get("stale_told") != status["time"]):
+        message = (f"⏳ *No backup since {_when(status['time'])}*\n"
+                   "The server is on, but its daily backup hasn't run\\. "
+                   "Check it's still listed in `crontab -l` on the server\\.")
+        if await send_admin_alert(bot, message):
+            _update_backup_state(stale_told=status["time"])
+        else:
+            logger.error("❌ Backup message couldn't be delivered, will retry next check")
+
+
 async def check_update_reports(bot: Bot):
     """
     Scheduled check. Tells admins about each run that changed something, and about
@@ -183,3 +312,5 @@ async def check_update_reports(bot: Bot):
         state = load_state()
         state.setdefault(host, {"report": report}).update(seen=report["time"], problems=report["problems"])
         _save_state(state)
+
+    await check_backup_status(bot)

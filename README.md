@@ -44,7 +44,7 @@ A Claude Vibe Coded comprehensive Telegram bot for managing and monitoring a Ple
 - `/status` - Check server status
 - `/remotecheck` - Check if Plex is accessible to outside users
 - `/disk` - Show free space per drive (shows the last reading if the server is off)
-- `/updates` - Show the last daily updates on each machine (authorized users)
+- `/updates` - Show the last daily updates on each machine, and the last backup (authorized users)
 
 ### Admin Commands
 - `/debug` - Show bot configuration
@@ -248,6 +248,13 @@ See `.env.example` for all available configuration options.
 - **Problems** - One alert when updates start failing and one when they work again
 - **Needs** `scripts/auto-update` on each machine, see [Automatic Daily Updates](#automatic-daily-updates-optional)
 
+### Backup Messages (Optional)
+- **Reads a backup summary** from the Plex server over SSH, if your own backup job writes one to `Backups/backup-status.json` in the SSH user's home folder (change it with `BACKUP_STATUS_FILE`)
+- **Problems** - One alert when a backup reports problems and one when it works again
+- **Missed backups** - One alert when the server is on but hasn't backed up for 2 days
+- **`/updates`** shows when it last ran and its size
+- **The summary** is JSON: `{"time": "2026-12-20T19:00:00+11:00", "size": "977M", "problems": []}`, with `time` in ISO format and each problem as a short sentence
+
 ### Other
 - **Silent notifications** - Configurable notification sounds
 
@@ -322,7 +329,7 @@ Plexbot/
 │   ├── disk_space.py                # Disk space readings and low-space alerts
 │   ├── idle_shutdown.py             # Smart shutdown when the server is idle
 │   ├── request_queue.py             # Requests saved while the server is off
-│   ├── update_reports.py            # Daily update reports and messages
+│   ├── update_reports.py            # Daily update and backup reports, and messages
 │   ├── schedule.py                  # Scheduled on/off hours
 │   └── recently_added.py            # Plex content notification system
 ├── scripts/
@@ -331,6 +338,7 @@ Plexbot/
     ├── requests.json                # Request tracking database
     ├── saved_requests.json          # Requests waiting for the server
     ├── update_reports.json          # Last update report from each machine
+    ├── backup_status.json           # Last backup summary from the server
     ├── disk_space.json              # Last disk reading and sent alerts
     └── notified_items.json          # Recently added notification tracking
 ```
@@ -356,6 +364,10 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.9 - Backup Messages
+- **Backup alerts** - Admins are messaged when the server's backup reports problems, or hasn't run for 2 days while the server is on
+- **`/updates` shows backups** - When the last backup ran, its size and any problems
 
 ### v2.8 - Daily Updates
 - **Automatic updates** - `scripts/auto-update` updates apt packages and Docker Compose containers daily, waiting while anyone is streaming

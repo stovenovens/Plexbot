@@ -16,6 +16,7 @@ from config import (
     RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ, TMDB_BEARER_TOKEN,
     PLEX_MAC, PLEX_BROADCAST_IP, SILENT_NOTIFICATIONS
 )
+from utils.arr_api import OFFLINE_ERROR, arr_error_message, requester_tag_label
 from utils.helpers import escape_md, answer_callback_once, forget_callback, edit_card
 from utils.request_queue import request_queue, item_title, SEASON_LABELS
 from utils.request_tracker import user_mention_md
@@ -326,8 +327,11 @@ async def handle_sonarr_partial(query, callback_data):
         await edit_msg(f"❌ {escape_md(err)}", parse_mode=ParseMode.MARKDOWN_V2)
         return
 
-    episodes, _ = await get_sonarr_episodes(sonarr_id)
-    episodes = episodes or []
+    # Without episodes, every season would wrongly show as "already monitored"
+    episodes, err = await get_sonarr_episodes(sonarr_id)
+    if err:
+        await edit_msg(f"❌ {escape_md(err)}", parse_mode=ParseMode.MARKDOWN_V2)
+        return
 
     # Create a moreeps session so all existing moreeps callbacks work
     session_id = f"moreeps_{user_id}_{int(_dt.now().timestamp())}"
@@ -1207,24 +1211,6 @@ async def handle_quality_profile_selection(query, callback_data):
 # take well over httpx's default 5s. Too short a timeout made adds "fail" even
 # though they went through.
 ADD_TIMEOUT = 30.0
-OFFLINE_ERROR = "Couldn't reach the server. It may be offline - use /on to wake it, then try again."
-
-
-def _arr_error_message(resp) -> str:
-    """Turn a Radarr/Sonarr error response into a short human-readable reason."""
-    try:
-        data = resp.json()
-        if isinstance(data, list):
-            msgs = [d.get("errorMessage") for d in data if isinstance(d, dict) and d.get("errorMessage")]
-            if msgs:
-                return "; ".join(dict.fromkeys(msgs))[:300]
-        elif isinstance(data, dict):
-            msg = data.get("message") or data.get("errorMessage")
-            if msg:
-                return str(msg)[:300]
-    except Exception:
-        pass
-    return f"HTTP {resp.status_code}"
 
 
 async def monitor_movie_in_radarr(movie, radarr_id, user_id, username):
@@ -1250,7 +1236,7 @@ async def monitor_movie_in_radarr(movie, radarr_id, user_id, username):
         return False, "Radarr took too long to respond. Please try again in a minute."
     if resp.status_code not in (200, 202):
         logger.error("❌ Radarr returned %d when monitoring '%s': %s", resp.status_code, title, resp.text)
-        return False, _arr_error_message(resp)
+        return False, arr_error_message(resp)
 
     logger.info("👁️ Now monitoring '%s' in Radarr (ID: %s) for %s", title, radarr_id, username)
     existing = request_tracker.find_existing_request("movie", movie.get("id"))
@@ -1278,7 +1264,7 @@ async def add_movie_to_radarr(movie, root_folder, quality_profile, user_id=None,
         # Get or create user tag for tracking
         tag_ids = []
         if username:
-            tag_id = await get_or_create_radarr_tag(username)
+            tag_id = await get_or_create_radarr_tag(username, user_id)
             if tag_id:
                 tag_ids.append(tag_id)
 
@@ -1360,7 +1346,7 @@ async def add_movie_to_radarr(movie, root_folder, quality_profile, user_id=None,
                     return True, None, radarr_id
                 if resp.status_code == 404:
                     continue  # this API version doesn't exist - try the next one
-                last_error = _arr_error_message(resp)
+                last_error = arr_error_message(resp)
                 logger.error("❌ Radarr API %s returned %d: %s", api_version, resp.status_code, resp.text)
                 break
 
@@ -1391,7 +1377,7 @@ async def add_tv_to_sonarr(show, root_folder, quality_profile, user_id=None, use
         # Get or create user tag for tracking
         tag_ids = []
         if username:
-            tag_id = await get_or_create_sonarr_tag(username)
+            tag_id = await get_or_create_sonarr_tag(username, user_id)
             if tag_id:
                 tag_ids.append(tag_id)
 
@@ -1474,7 +1460,7 @@ async def add_tv_to_sonarr(show, root_folder, quality_profile, user_id=None, use
                     return True, None, sonarr_id
                 if resp.status_code == 404:
                     continue  # this API version doesn't exist - try the next one
-                last_error = _arr_error_message(resp)
+                last_error = arr_error_message(resp)
                 logger.error("❌ Sonarr API %s returned %d: %s", api_version, resp.status_code, resp.text)
                 break
 
@@ -1510,121 +1496,46 @@ async def get_tvdb_id_from_tmdb(tmdb_id):
         return None
 
 
-async def get_or_create_radarr_tag(username: str) -> int:
-    """
-    Get or create a tag in Radarr for tracking who requested the content.
-    Tag format: plexbot-username
+async def get_or_create_radarr_tag(username: str, user_id: int = None) -> int:
+    """Get or create the Radarr tag showing who requested the content. Returns its ID, or None."""
+    return await _get_or_create_tag("Radarr", RADARR_URL, RADARR_API_KEY, username, user_id)
 
-    Returns:
-        Tag ID if successful, None otherwise
-    """
-    if not (RADARR_URL and RADARR_API_KEY):
+
+async def get_or_create_sonarr_tag(username: str, user_id: int = None) -> int:
+    """Get or create the Sonarr tag showing who requested the content. Returns its ID, or None."""
+    return await _get_or_create_tag("Sonarr", SONARR_URL, SONARR_API_KEY, username, user_id)
+
+
+async def _get_or_create_tag(app: str, url: str, api_key: str, username: str, user_id: int = None):
+    tag_label = requester_tag_label(username, user_id)
+    if not (url and api_key and tag_label):
         return None
 
-    tag_label = f"plexbot-{username.lower()}"
+    # Tags made before labels were cleaned up may still use the raw name
+    old_label = f"plexbot-{username.lower()}"
 
-    try:
-        base_url = RADARR_URL.rstrip('/')
-        headers = {"X-Api-Key": RADARR_API_KEY, "Content-Type": "application/json"}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    # First, get existing tags
-                    tags_url = f"{base_url}/api/{api_version}/tag"
-                    resp = await client.get(tags_url, headers=headers)
-
-                    if resp.status_code == 200:
-                        tags = resp.json()
-                        # Check if tag already exists
-                        for tag in tags:
-                            if tag.get("label", "").lower() == tag_label:
-                                logger.debug("Found existing Radarr tag: %s (ID: %d)", tag_label, tag["id"])
-                                return tag["id"]
-
-                        # Tag doesn't exist, create it
-                        create_resp = await client.post(
-                            tags_url,
-                            headers=headers,
-                            json={"label": tag_label}
-                        )
-
-                        if create_resp.status_code in [200, 201]:
-                            new_tag = create_resp.json()
-                            logger.info("✅ Created Radarr tag: %s (ID: %d)", tag_label, new_tag["id"])
-                            return new_tag["id"]
-                        else:
-                            logger.error("❌ Failed to create Radarr tag: %d", create_resp.status_code)
-                            return None
-
-                    elif resp.status_code == 404:
-                        continue
-                except Exception as e:
-                    logger.debug("Radarr tag API %s failed: %s", api_version, e)
+    headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
+    async with AsyncClient(timeout=10.0) as client:
+        for api_version in ["v3", "v2", "v1"]:
+            tags_url = f"{url.rstrip('/')}/api/{api_version}/tag"
+            try:
+                resp = await client.get(tags_url, headers=headers)
+                if resp.status_code != 200:
                     continue
 
-            return None
+                existing = {tag.get("label", "").lower(): tag["id"] for tag in resp.json()}
+                for label in (old_label, tag_label):
+                    if label in existing:
+                        logger.debug("Found existing %s tag: %s (ID: %d)", app, label, existing[label])
+                        return existing[label]
 
-    except Exception as e:
-        logger.error("❌ Error getting/creating Radarr tag: %s", e)
-        return None
-
-
-async def get_or_create_sonarr_tag(username: str) -> int:
-    """
-    Get or create a tag in Sonarr for tracking who requested the content.
-    Tag format: plexbot-username
-
-    Returns:
-        Tag ID if successful, None otherwise
-    """
-    if not (SONARR_URL and SONARR_API_KEY):
-        return None
-
-    tag_label = f"plexbot-{username.lower()}"
-
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY, "Content-Type": "application/json"}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    # First, get existing tags
-                    tags_url = f"{base_url}/api/{api_version}/tag"
-                    resp = await client.get(tags_url, headers=headers)
-
-                    if resp.status_code == 200:
-                        tags = resp.json()
-                        # Check if tag already exists
-                        for tag in tags:
-                            if tag.get("label", "").lower() == tag_label:
-                                logger.debug("Found existing Sonarr tag: %s (ID: %d)", tag_label, tag["id"])
-                                return tag["id"]
-
-                        # Tag doesn't exist, create it
-                        create_resp = await client.post(
-                            tags_url,
-                            headers=headers,
-                            json={"label": tag_label}
-                        )
-
-                        if create_resp.status_code in [200, 201]:
-                            new_tag = create_resp.json()
-                            logger.info("✅ Created Sonarr tag: %s (ID: %d)", tag_label, new_tag["id"])
-                            return new_tag["id"]
-                        else:
-                            logger.error("❌ Failed to create Sonarr tag: %d", create_resp.status_code)
-                            return None
-
-                    elif resp.status_code == 404:
-                        continue
-                except Exception as e:
-                    logger.debug("Sonarr tag API %s failed: %s", api_version, e)
-                    continue
-
-            return None
-
-    except Exception as e:
-        logger.error("❌ Error getting/creating Sonarr tag: %s", e)
-        return None
+                resp = await client.post(tags_url, headers=headers, json={"label": tag_label})
+                if resp.status_code in [200, 201]:
+                    tag_id = resp.json()["id"]
+                    logger.info("✅ Created %s tag: %s (ID: %d)", app, tag_label, tag_id)
+                    return tag_id
+                logger.error("❌ Failed to create %s tag %s: %s", app, tag_label, arr_error_message(resp))
+                return None
+            except Exception as e:
+                logger.warning("⚠️ %s tag API %s failed: %s", app, api_version, e or type(e).__name__)
+    return None

@@ -16,6 +16,7 @@ from telegram import Bot
 from telegram.constants import ParseMode
 
 from config import RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY, MELBOURNE_TZ
+from utils.arr_api import OFFLINE_ERROR
 from utils.helpers import escape_md, send_to_bot_topic
 from utils.request_tracker import request_tracker, user_mention_md
 
@@ -172,7 +173,7 @@ async def _process_entry(entry: Dict) -> Optional[str]:
     """
     from commands.request_commands import request_manager, radarr_status
     from commands.request_callbacks import (
-        OFFLINE_ERROR, RADARR_STATUS_TEXT, add_movie_to_radarr, add_tv_to_sonarr, monitor_movie_in_radarr
+        RADARR_STATUS_TEXT, add_movie_to_radarr, add_tv_to_sonarr, monitor_movie_in_radarr
     )
 
     item, is_movie = entry["item"], entry["media_type"] == "movie"

@@ -16,7 +16,6 @@ A Claude Vibe Coded comprehensive Telegram bot for managing and monitoring a Ple
 - ➕ **More Episodes** - Add more seasons/episodes to shows already in Sonarr
 - 🔍 **Duplicate Detection** - Checks Plex library and Sonarr/Radarr before adding content
 - 🌐 **Remote Access Check** - Verify if Plex is accessible to outside users
-- 📢 **Recently Added Notifications** - Automatic notifications when new content is added to Plex
 - 👋 **Auto Welcome** - Sends setup instructions to new group members automatically
 - 🧹 **Auto Cleanup** - Removes stale request tracking entries when media is deleted from Radarr/Sonarr
 - ⏳ **Smart Upcoming Detection** - Correctly identifies unaired seasons and shows the right message instead of falsely reporting downloads
@@ -241,9 +240,8 @@ See `.env.example` for all available configuration options.
 - **Notifications** - Telegram alerts for all shutdown events
 
 ### Recently Added Notifications
-- **Tautulli Integration** - Monitors Plex for newly added content every 5 minutes
-- **Smart Filtering** - Skips content added via user requests (they already get notified)
-- **Duplicate Prevention** - Tracks notified items to avoid repeat notifications
+- **Sent by Tautulli, not Plexbot** - To announce new movies and episodes in the group, add a Telegram notification agent in Tautulli (Settings → Notification Agents) with the Recently Added trigger
+- **Requests** - Plexbot still tags people when something they requested is ready
 
 ### Disk Space Alerts
 - **Hourly check** - Reads free space from Radarr/Sonarr while the server is on
@@ -338,8 +336,7 @@ Plexbot/
 │   ├── idle_shutdown.py             # Smart shutdown when the server is idle
 │   ├── request_queue.py             # Requests saved while the server is off
 │   ├── update_reports.py            # Daily update and backup reports, and messages
-│   ├── schedule.py                  # Scheduled on/off hours
-│   └── recently_added.py            # Plex content notification system
+│   └── schedule.py                  # Scheduled on/off hours
 ├── scripts/
 │   └── auto-update/                 # Daily apt and Docker updates, installed on each machine
 └── data/
@@ -347,8 +344,7 @@ Plexbot/
     ├── saved_requests.json          # Requests waiting for the server
     ├── update_reports.json          # Last update report from each machine
     ├── backup_status.json           # Last backup summary from the server
-    ├── disk_space.json              # Last disk reading and sent alerts
-    └── notified_items.json          # Recently added notification tracking
+    └── disk_space.json              # Last disk reading and sent alerts
 ```
 
 ## Contributing

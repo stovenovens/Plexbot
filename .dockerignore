@@ -24,7 +24,6 @@ bot.log
 *.old
 *.service
 .claude/
-setup_git.sh
 LICENSE
 README.md
 docker-compose.yml

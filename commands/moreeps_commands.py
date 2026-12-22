@@ -8,9 +8,10 @@ from datetime import datetime
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from httpx import AsyncClient
+from httpx import AsyncClient, ConnectError, ConnectTimeout, TimeoutException, TransportError
 
 from config import SONARR_URL, SONARR_API_KEY, SILENT_NOTIFICATIONS, GROUP_CHAT_ID, BOT_TOPIC_ID
+from utils.arr_api import OFFLINE_ERROR, arr_error_message
 from utils.helpers import send_command_response, escape_md, answer_callback_once, forget_callback
 
 logger = logging.getLogger(__name__)
@@ -19,195 +20,100 @@ logger = logging.getLogger(__name__)
 moreeps_sessions = {}
 
 
-async def get_sonarr_api_version():
-    """Detect working Sonarr API version"""
+# Changing episodes and starting searches can be slow for shows with many episodes
+READ_TIMEOUT = 15.0
+CHANGE_TIMEOUT = 30.0
+
+
+async def _sonarr_request(method: str, path: str, timeout: float = READ_TIMEOUT, **kwargs):
+    """
+    Call Sonarr, trying older API versions if the newest isn't there.
+    Returns (data, error). Only a failed connection is reported as offline.
+    """
     if not (SONARR_URL and SONARR_API_KEY):
-        return None
+        return None, "Sonarr not configured"
 
-    base_url = SONARR_URL.rstrip('/')
-    headers = {"X-Api-Key": SONARR_API_KEY}
-
-    async with AsyncClient(timeout=10.0) as client:
-        for api_version in ["v3", "v2", "v1"]:
-            try:
-                url = f"{base_url}/api/{api_version}/system/status"
-                resp = await client.get(url, headers=headers)
-                if resp.status_code == 200:
-                    return api_version
-            except Exception:
-                continue
-    return None
+    try:
+        async with AsyncClient(timeout=timeout) as client:
+            for api_version in ["v3", "v2", "v1"]:
+                resp = await client.request(
+                    method, f"{SONARR_URL.rstrip('/')}/api/{api_version}/{path}",
+                    headers={"X-Api-Key": SONARR_API_KEY}, **kwargs
+                )
+                if resp.status_code == 404:
+                    continue
+                if resp.is_success:
+                    return (resp.json() if method == "GET" else None), None
+                logger.error("❌ Sonarr %s %s (%s) returned %d: %s",
+                             method, path, api_version, resp.status_code, resp.text[:300])
+                return None, f"Sonarr returned an error: {arr_error_message(resp)}"
+        logger.error("❌ Sonarr %s %s: not found", method, path)
+        return None, "Sonarr couldn't find that. The show may have been removed, or the Sonarr URL in .env is wrong."
+    except (ConnectError, ConnectTimeout) as e:
+        logger.warning("⚠️ Couldn't connect to Sonarr: %s", e or type(e).__name__)
+        return None, OFFLINE_ERROR
+    except TimeoutException:
+        logger.warning("⚠️ Sonarr %s %s timed out", method, path)
+        return None, "Sonarr took too long to respond. Please try again in a minute."
+    except TransportError as e:
+        logger.warning("⚠️ Lost connection to Sonarr during %s %s: %s", method, path, type(e).__name__)
+        return None, "Lost connection to Sonarr. Please try again in a minute."
+    except Exception as e:
+        logger.error("❌ Sonarr %s %s failed: %s", method, path, e)
+        return None, "Sonarr sent a reply I couldn't read. Check the Sonarr URL in .env."
 
 
 async def search_sonarr_series(query: str):
     """Search for a TV series in Sonarr's library by title"""
-    if not (SONARR_URL and SONARR_API_KEY):
-        return None, "Sonarr not configured"
+    all_series, error = await _sonarr_request("GET", "series")
+    if error:
+        return None, error
 
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    url = f"{base_url}/api/{api_version}/series"
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        all_series = resp.json()
-
-                        # Search by title (case-insensitive partial match)
-                        query_lower = query.lower().strip()
-                        matches = []
-                        for series in all_series:
-                            title = series.get("title", "").lower()
-                            # Exact match gets priority
-                            if title == query_lower:
-                                matches.insert(0, series)
-                            elif query_lower in title:
-                                matches.append(series)
-
-                        return matches, None
-                    elif resp.status_code == 404:
-                        continue
-                except Exception:
-                    continue
-
-            return None, "Server is offline. Please use /on to wake it up, then try again."
-
-    except Exception as e:
-        logger.error("Failed to search Sonarr series: %s", e)
-        return None, str(e)
+    # Search by title (case-insensitive partial match)
+    query_lower = query.lower().strip()
+    matches = []
+    for series in all_series:
+        title = series.get("title", "").lower()
+        # Exact match gets priority
+        if title == query_lower:
+            matches.insert(0, series)
+        elif query_lower in title:
+            matches.append(series)
+    return matches, None
 
 
 async def get_sonarr_series_details(sonarr_id: int):
     """Get full series details from Sonarr including seasons"""
-    if not (SONARR_URL and SONARR_API_KEY):
-        return None, "Sonarr not configured"
-
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    url = f"{base_url}/api/{api_version}/series/{sonarr_id}"
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        return resp.json(), None
-                    elif resp.status_code == 404:
-                        continue
-                except Exception:
-                    continue
-
-            return None, "Server is offline. Please use /on to wake it up, then try again."
-
-    except Exception as e:
-        logger.error("Failed to get series details: %s", e)
-        return None, str(e)
+    return await _sonarr_request("GET", f"series/{sonarr_id}")
 
 
 async def get_sonarr_episodes(sonarr_id: int):
     """Get all episodes for a series from Sonarr"""
-    if not (SONARR_URL and SONARR_API_KEY):
-        return None, "Sonarr not configured"
-
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    url = f"{base_url}/api/{api_version}/episode?seriesId={sonarr_id}"
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        return resp.json(), None
-                    elif resp.status_code == 404:
-                        continue
-                except Exception:
-                    continue
-
-            return None, "Server is offline. Please use /on to wake it up, then try again."
-
-    except Exception as e:
-        logger.error("Failed to get episodes: %s", e)
-        return None, str(e)
+    return await _sonarr_request("GET", "episode", params={"seriesId": sonarr_id})
 
 
 async def set_episode_monitoring(episode_ids: list, monitored: bool = True):
     """Set monitoring status for specific episodes in Sonarr"""
-    if not (SONARR_URL and SONARR_API_KEY):
-        return False, "Sonarr not configured"
-
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY, "Content-Type": "application/json"}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    url = f"{base_url}/api/{api_version}/episode/monitor"
-                    data = {
-                        "episodeIds": episode_ids,
-                        "monitored": monitored
-                    }
-                    resp = await client.put(url, headers=headers, json=data)
-                    if resp.status_code in [200, 202]:
-                        logger.info("Set monitoring for %d episodes to %s", len(episode_ids), monitored)
-                        return True, None
-                    elif resp.status_code == 404:
-                        continue
-                    else:
-                        logger.error("Sonarr episode monitor API %s returned %d: %s",
-                                    api_version, resp.status_code, resp.text)
-                        continue
-                except Exception:
-                    continue
-
-            return False, "Server is offline. Please use /on to wake it up, then try again."
-
-    except Exception as e:
-        logger.error("Failed to set episode monitoring: %s", e)
-        return False, str(e)
+    _, error = await _sonarr_request(
+        "PUT", "episode/monitor", CHANGE_TIMEOUT,
+        json={"episodeIds": episode_ids, "monitored": monitored}
+    )
+    if error:
+        return False, error
+    logger.info("Set monitoring for %d episodes to %s", len(episode_ids), monitored)
+    return True, None
 
 
 async def trigger_episode_search(episode_ids: list):
     """Trigger a search for specific episodes in Sonarr"""
-    if not (SONARR_URL and SONARR_API_KEY):
-        return False, "Sonarr not configured"
-
-    try:
-        base_url = SONARR_URL.rstrip('/')
-        headers = {"X-Api-Key": SONARR_API_KEY, "Content-Type": "application/json"}
-
-        async with AsyncClient(timeout=10.0) as client:
-            for api_version in ["v3", "v2", "v1"]:
-                try:
-                    url = f"{base_url}/api/{api_version}/command"
-                    data = {
-                        "name": "EpisodeSearch",
-                        "episodeIds": episode_ids
-                    }
-                    resp = await client.post(url, headers=headers, json=data)
-                    if resp.status_code in [200, 201]:
-                        logger.info("Triggered search for %d episodes", len(episode_ids))
-                        return True, None
-                    elif resp.status_code == 404:
-                        continue
-                    else:
-                        logger.error("Sonarr command API %s returned %d: %s",
-                                    api_version, resp.status_code, resp.text)
-                        continue
-                except Exception:
-                    continue
-
-            return False, "Server is offline. Please use /on to wake it up, then try again."
-
-    except Exception as e:
-        logger.error("Failed to trigger episode search: %s", e)
-        return False, str(e)
+    _, error = await _sonarr_request(
+        "POST", "command", CHANGE_TIMEOUT,
+        json={"name": "EpisodeSearch", "episodeIds": episode_ids}
+    )
+    if error:
+        return False, error
+    logger.info("Triggered search for %d episodes", len(episode_ids))
+    return True, None
 
 
 async def moreeps_command(update, context: CallbackContext):
@@ -342,7 +248,13 @@ async def show_series_seasons(update, context_or_query, series, user_id):
     # Get episode data to determine status per season
     episodes, ep_error = await get_sonarr_episodes(sonarr_id)
     if ep_error:
-        episodes = []
+        # Without episodes, every season would wrongly show as "already monitored"
+        msg = f"❌ Failed to get episodes: {escape_md(ep_error)}"
+        if hasattr(context_or_query, 'edit_message_text'):
+            await context_or_query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN_V2)
+        else:
+            await send_command_response(update, context_or_query, msg, parse_mode=ParseMode.MARKDOWN_V2)
+        return
 
     # Build season info
     seasons = series_data.get("seasons", [])
@@ -744,9 +656,11 @@ async def handle_monitor_all_seasons(query, callback_data, user_id):
 
     search_msg = ""
     if search_ids:
-        search_success, _ = await trigger_episode_search(search_ids)
+        search_success, search_error = await trigger_episode_search(search_ids)
         if search_success:
             search_msg = f"\n🔍 Searching for {len(search_ids)} missing episode\\(s\\)\\.\\.\\."
+        else:
+            search_msg = f"\n⚠️ Couldn't start the search: {escape_md(search_error)}"
 
     await query.edit_message_text(
         f"✅ *{escape_md(title)}*\n\n"
@@ -814,9 +728,11 @@ async def handle_monitor_all_in_season(query, callback_data, user_id):
 
     search_msg = ""
     if search_ids:
-        search_success, _ = await trigger_episode_search(search_ids)
+        search_success, search_error = await trigger_episode_search(search_ids)
         if search_success:
             search_msg = f"\n🔍 Searching for {len(search_ids)} missing episode\\(s\\)\\.\\.\\."
+        else:
+            search_msg = f"\n⚠️ Couldn't start the search: {escape_md(search_error)}"
 
     await query.edit_message_text(
         f"✅ *{escape_md(title)}* \\- Season {season_number}\n\n"
@@ -882,11 +798,13 @@ async def handle_monitor_missing_in_season(query, callback_data, user_id):
         return
 
     # Trigger search
-    search_success, _ = await trigger_episode_search(episode_ids)
+    search_success, search_error = await trigger_episode_search(episode_ids)
 
     search_msg = ""
     if search_success:
         search_msg = f"\n🔍 Searching for {len(episode_ids)} episode\\(s\\)\\.\\.\\."
+    else:
+        search_msg = f"\n⚠️ Couldn't start the search: {escape_md(search_error)}"
 
     await query.edit_message_text(
         f"✅ *{escape_md(title)}* \\- Season {season_number}\n\n"
@@ -995,9 +913,11 @@ async def handle_monitor_selected(query, callback_data, user_id):
 
     search_msg = ""
     if search_ids:
-        search_success, _ = await trigger_episode_search(search_ids)
+        search_success, search_error = await trigger_episode_search(search_ids)
         if search_success:
             search_msg = f"\n🔍 Searching for {len(search_ids)} episode\\(s\\)\\.\\.\\."
+        else:
+            search_msg = f"\n⚠️ Couldn't start the search: {escape_md(search_error)}"
 
     await query.edit_message_text(
         f"✅ *{escape_md(title)}* \\- Season {season_number}\n\n"

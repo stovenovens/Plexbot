@@ -49,6 +49,7 @@ A Claude Vibe Coded comprehensive Telegram bot for managing and monitoring a Ple
 ### Admin Commands
 - `/debug` - Show bot configuration
 - `/logs` - View recent logs (authorized users)
+- `/testrequest` - Test the TMDB, Radarr and Sonarr connections
 - `/testwake` - Test Wake-on-LAN
 - `/info` - Show help and available commands
 - `/welcome` - Show the welcome/getting started message
@@ -323,6 +324,7 @@ Plexbot/
 ├── utils/
 │   ├── __init__.py
 │   ├── helpers.py                   # Shared utility functions
+│   ├── arr_api.py                   # Shared Radarr/Sonarr error messages and tag names
 │   ├── logging_setup.py             # Session-based logging
 │   ├── server_status.py             # Server monitoring and wake functions
 │   ├── request_tracker.py           # Request persistence and status tracking
@@ -364,6 +366,11 @@ If you find this bot useful, consider supporting development:
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### v2.9.1 - Bug Fixes
+- **`/moreeps` errors** - Says the server is offline only when it can't be reached; otherwise shows Sonarr's own error or a timeout message
+- **Requester tags** - Requests from people without a Telegram username, or with `_` in it, are now tagged in Radarr/Sonarr
+- **`/testrequest`** - Was listed in `/info` but didn't work
 
 ### v2.9 - Backup Messages
 - **Backup alerts** - Admins are messaged when the server's backup reports problems, or hasn't run for 2 days while the server is on

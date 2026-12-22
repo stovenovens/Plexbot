@@ -22,7 +22,7 @@ from utils.disk_space import fetch_disk_space, format_drive, get_last_reading
 from utils.helpers import send_command_response, escape_md, answer_callback_once, forget_callback
 from utils.server_status import check_server_status, shutdown_server
 from utils.update_reports import (
-    format_backup, format_report, load_backup_state, load_state, refresh_reports, request_update, update_keyboard
+    format_updates, load_state, refresh_reports, request_updates, track_message, update_keyboard
 )
 
 logger = logging.getLogger(__name__)
@@ -188,16 +188,10 @@ async def updates_command(update, context: CallbackContext):
 
     try:
         state = await refresh_reports()
-        backup = load_backup_state().get("status")
-        now = datetime.now(MELBOURNE_TZ)
-        sections = [format_report(entry["report"], now) for _, entry in sorted(state.items())]
-        if backup:
-            sections.append(format_backup(backup, now))
-        if not sections:
-            msg = "🔄 No update reports yet\\. They need the latest `scripts/auto-update` on each machine\\."
-        else:
-            msg = "🔄 *Daily Updates*\n\n" + "\n\n".join(sections)
-        await send_command_response(update, context, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=update_keyboard(state))
+        sent = await send_command_response(
+            update, context, format_updates(state), parse_mode=ParseMode.MARKDOWN_V2, reply_markup=update_keyboard(state)
+        )
+        track_message(sent)
 
     except Exception as e:
         logger.error("❌ Updates command failed: %s", e)
@@ -211,7 +205,7 @@ async def handle_update_now(update, context: CallbackContext):
         if query.from_user.id not in OFF_USER_IDS:
             await answer_callback_once(query, "❌ Not authorized.", show_alert=True)
             return
-        text = await request_update(context.bot, query.data.split("_", 1)[1])
+        text = await request_updates(context.bot, query.data.split("_", 1)[1], query.message)
         await answer_callback_once(query, text, show_alert=True)
         try:
             await query.edit_message_reply_markup(reply_markup=update_keyboard(load_state()))

@@ -17,6 +17,7 @@ from typing import Dict, List, Optional
 
 import paramiko
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
 
 from config import PLEX_SERVER_IP, PLEX_SSH_USER, PLEX_SSH_PASSWORD, MELBOURNE_TZ, BACKUP_STATUS_FILE
 from utils.helpers import escape_md, send_admin_alert
@@ -78,7 +79,8 @@ def load_state() -> Dict:
     """
     {host: {"report": {...}, "seen": report time, "problems": problems last told,
             "machine": "local" or "server", "can_update": whether it takes requests,
-            "request": {"id", "asked"} while waiting for one, "result": the last answer}}
+            "request": {"id", "asked", "messages": [[chat ID, message ID]] showing it} while
+            waiting for one, "result": the last answer}}
     """
     return _load(STATE_FILE)
 
@@ -293,6 +295,18 @@ def format_backup(status: Dict, now: datetime) -> str:
     return "\n".join(lines)
 
 
+def format_updates(state: Dict) -> str:
+    """The whole /updates message, in MarkdownV2"""
+    now = datetime.now(MELBOURNE_TZ)
+    sections = [format_report(entry["report"], now) for _, entry in sorted(state.items())]
+    backup = load_backup_state().get("status")
+    if backup:
+        sections.append(format_backup(backup, now))
+    if not sections:
+        return "🔄 No update reports yet\\. They need the latest `scripts/auto-update` on each machine\\."
+    return "🔄 *Daily Updates*\n\n" + "\n\n".join(sections)
+
+
 async def check_backup_status(bot: Bot):
     """
     Tells admins about a backup problem once when it starts and once when it's fixed,
@@ -373,9 +387,16 @@ async def check_update_reports(bot: Bot):
 
 # --- Update now ---
 
+def _ready_machines(state: Dict) -> List[str]:
+    """Machines that can take a request and aren't already updating"""
+    return [e["machine"] for _, e in sorted(state.items()) if e.get("can_update") and not e.get("request")]
+
+
 def update_keyboard(state: Dict) -> Optional[InlineKeyboardMarkup]:
-    """A button for each machine that can be asked to update right now"""
+    """A button for each machine that can be asked to update right now, and one for all of them"""
     rows = []
+    if len(_ready_machines(state)) > 1:
+        rows.append([InlineKeyboardButton("🔄 Update all", callback_data="updatenow_all")])
     for host, entry in sorted(state.items()):
         if entry.get("request"):
             rows.append([InlineKeyboardButton(f"⏳ Updating {host}…", callback_data=f"updatenow_{entry['machine']}")])
@@ -384,8 +405,19 @@ def update_keyboard(state: Dict) -> Optional[InlineKeyboardMarkup]:
     return InlineKeyboardMarkup(rows) if rows else None
 
 
-async def request_update(bot: Bot, machine: str) -> str:
-    """Ask a machine to update. Returns what to tell the person who pressed the button."""
+async def request_updates(bot: Bot, choice: str, message=None) -> str:
+    """
+    Ask one machine, or "all" that are ready, to update. message is the one holding the
+    buttons, refreshed when they finish. Returns what to tell the person who pressed.
+    """
+    machines = _ready_machines(load_state()) if choice == "all" else [choice]
+    if not machines:
+        return "⏳ There's nothing left to start. Send /updates to see how they're going."
+    answers = await asyncio.gather(*(_request_update(bot, m, message) for m in machines))
+    return "\n".join(answers)[:200]  # the most Telegram shows in a pop-up
+
+
+async def _request_update(bot: Bot, machine: str, message) -> str:
     state = load_state()
     host = next((h for h, e in state.items() if e.get("machine") == machine), None)
     if not host:
@@ -395,7 +427,8 @@ async def request_update(bot: Bot, machine: str) -> str:
 
     # Saved first, so a second press or a restart of the bot can't lose track of it
     request_id = uuid.uuid4().hex
-    state[host]["request"] = {"id": request_id, "asked": datetime.now(MELBOURNE_TZ).isoformat()}
+    state[host]["request"] = {"id": request_id, "asked": datetime.now(MELBOURNE_TZ).isoformat(), "messages": []}
+    _show_progress_in(state[host]["request"], message)
     _save_state(state)
     try:
         await asyncio.to_thread(_ask_local if machine == "local" else _ask_server, request_id)
@@ -410,6 +443,34 @@ async def request_update(bot: Bot, machine: str) -> str:
     logger.info("🔄 Asked %s to update", host)
     start_watching(bot)
     return f"🔄 Updating {host}. I'll message you when it's done."
+
+
+def _show_progress_in(request: Dict, message):
+    if message:
+        request.setdefault("messages", []).append([message.chat_id, message.message_id])
+
+
+def track_message(message):
+    """Refresh this /updates message too when the updates it shows as running finish"""
+    state = load_state()
+    running = [e["request"] for e in state.values() if e.get("request")]
+    for request in running:
+        _show_progress_in(request, message)
+    if running:
+        _save_state(state)
+
+
+async def _refresh_messages(bot: Bot, messages: List):
+    """Show the latest reports and buttons in /updates messages sent earlier"""
+    state = load_state()
+    for chat_id, message_id in messages:
+        try:
+            await bot.edit_message_text(
+                format_updates(state), chat_id=chat_id, message_id=message_id,
+                parse_mode=ParseMode.MARKDOWN_V2, reply_markup=update_keyboard(state)
+            )
+        except Exception as e:
+            logger.warning("⚠️ Couldn't refresh an /updates message: %s", e)  # e.g. it was deleted
 
 
 def start_watching(bot: Bot):
@@ -454,6 +515,7 @@ async def check_requests(bot: Bot, machines):
             # Already told here, so the regular check needn't repeat it
             state[host].update(seen=entry["report"]["time"], problems=entry["report"]["problems"])
         _save_state(state)
+        await _refresh_messages(bot, request.get("messages", []))
 
 
 def _outcome_text(host: str, outcome: str, report: Dict) -> str:

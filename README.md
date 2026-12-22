@@ -164,7 +164,7 @@ Settings are in `/etc/auto-update.conf`. Containers pinned to a version (such as
 
 Plexbot messages admins when a machine updates or has a problem, and `/updates` shows the latest from each. It reads the server's report using the SSH settings that `/off` uses, and the report of the machine it runs on through the `/var/lib/auto-update` line in `docker-compose.yml`. To get a newer version of the script, copy and install it again; your settings are kept.
 
-**Update now buttons:** `/updates` shows a button for each machine that is on and set up for it, and messages admins when that update finishes, even if nothing was new. To set it up:
+**Update now buttons:** `/updates` shows a button for each machine that is on and set up for it (and **Update all** when there are two), and messages admins when that update finishes, even if nothing was new. To set it up:
 1. Install the latest `scripts/auto-update` on each machine, answering `y` to turn on daily updates. On the Plex server, do it while logged in as the user in `PLEX_SSH_USER`.
 2. On the machine that runs Plexbot, add the `/var/lib/auto-update/requests` line from `docker-compose.yml` to your own copy, then run `docker compose up -d`.
 
@@ -375,6 +375,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ### v2.10 - Update Now
 - **Update now buttons** - `/updates` can start an update on each machine and messages admins when it finishes
+- **Update all** - One button for both machines, and the `/updates` message refreshes itself when an update finishes
 - **Failed updates retry** - `auto-update --now` is retried hourly after a problem, even if that day's update was already done
 
 ### v2.9.1 - Bug Fixes

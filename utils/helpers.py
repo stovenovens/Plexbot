@@ -75,6 +75,7 @@ async def send_command_response(update, context: CallbackContext, message: str, 
 
     Note: Commands are now filtered to only work in bot topic (ID 15980),
     so this will always send to the bot topic where the command originated.
+    Returns the sent message, or None if it couldn't be delivered.
     """
     # Use config setting if not explicitly specified
     if silent is None:
@@ -82,7 +83,7 @@ async def send_command_response(update, context: CallbackContext, message: str, 
 
     try:
         # Send to bot topic
-        await context.bot.send_message(
+        sent = await context.bot.send_message(
             chat_id=GROUP_CHAT_ID,
             text=message,
             message_thread_id=BOT_TOPIC_ID,
@@ -91,17 +92,19 @@ async def send_command_response(update, context: CallbackContext, message: str, 
             reply_markup=reply_markup
         )
         logger.info("✅ Command response sent to bot topic (silent: %s)", silent)
+        return sent
 
     except Exception as e:
         logger.error("❌ Failed to send command response: %s", e)
         # Fallback: send to where command was issued
         try:
             if update.message and hasattr(update.message, 'reply_text'):
-                await update.message.reply_text(message, parse_mode=parse_mode, disable_notification=silent, reply_markup=reply_markup)
+                sent = await update.message.reply_text(message, parse_mode=parse_mode, disable_notification=silent, reply_markup=reply_markup)
                 logger.info("✅ Command response sent as fallback to original location (silent: %s)", silent)
+                return sent
             else:
                 # Last resort: send to main group without topic
-                await context.bot.send_message(
+                sent = await context.bot.send_message(
                     chat_id=GROUP_CHAT_ID,
                     text=message,
                     parse_mode=parse_mode,
@@ -109,6 +112,7 @@ async def send_command_response(update, context: CallbackContext, message: str, 
                     reply_markup=reply_markup
                 )
                 logger.info("✅ Command response sent to main group as last resort (silent: %s)", silent)
+                return sent
         except Exception as fallback_error:
             logger.error("❌ Failed to send response even as fallback: %s", fallback_error)
 

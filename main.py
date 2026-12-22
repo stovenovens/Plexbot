@@ -17,7 +17,10 @@ from config import *
 from utils.logging_setup import setup_logging
 from utils.server_status import scheduled_wake, scheduled_shutdown
 from commands.media_commands import nowplaying_command, upcoming_command, hot_command, stats_command, queue_command, search_plex_command
-from commands.server_commands import on_command, off_command, check_status_command, remote_check_command, disk_command, updates_command
+from commands.server_commands import (
+    on_command, off_command, check_status_command, remote_check_command, disk_command, updates_command,
+    handle_update_now
+)
 from commands.admin_commands import (
     debug_command, logs_command, testrequest_command, testwake_command, info_command, welcome_command,
     requests_admin_command, clearrequest_command, clearrequests_command,
@@ -151,7 +154,7 @@ async def on_startup(app):
         logger.info("⏸️ Disk space alerts disabled")
 
     # Tell admins what the daily auto-update did on this machine and the server
-    from utils.update_reports import check_update_reports, CHECK_INTERVAL_MINUTES as UPDATE_CHECK_MINUTES
+    from utils.update_reports import check_update_reports, start_watching, CHECK_INTERVAL_MINUTES as UPDATE_CHECK_MINUTES
     scheduler.add_job(
         check_update_reports,
         'interval',
@@ -162,6 +165,7 @@ async def on_startup(app):
         misfire_grace_time=300,
         coalesce=True
     )
+    start_watching(app.bot)  # in case an update an admin asked for restarted the bot
 
     scheduler.start()
     logger.info("📅 Scheduler started with %d jobs", len(scheduler.get_jobs()))
@@ -291,6 +295,7 @@ def main():
 
     # Callback query handlers (pattern-filtered to avoid conflicts)
     app.add_handler(CallbackQueryHandler(handle_moreeps_callback, pattern=r"^moreeps_"))
+    app.add_handler(CallbackQueryHandler(handle_update_now, pattern=r"^updatenow_"))
     app.add_handler(CallbackQueryHandler(handle_request_callback))
 
     logger.info("🚀 Bot starting up...")

@@ -70,7 +70,7 @@ def format_duration(seconds):
     else:
         return f"{minutes}m"
 
-async def send_command_response(update, context: CallbackContext, message: str, parse_mode=None, silent=None):
+async def send_command_response(update, context: CallbackContext, message: str, parse_mode=None, silent=None, reply_markup=None):
     """Send command response to bot topic
 
     Note: Commands are now filtered to only work in bot topic (ID 15980),
@@ -87,7 +87,8 @@ async def send_command_response(update, context: CallbackContext, message: str, 
             text=message,
             message_thread_id=BOT_TOPIC_ID,
             parse_mode=parse_mode,
-            disable_notification=silent
+            disable_notification=silent,
+            reply_markup=reply_markup
         )
         logger.info("✅ Command response sent to bot topic (silent: %s)", silent)
 
@@ -96,7 +97,7 @@ async def send_command_response(update, context: CallbackContext, message: str, 
         # Fallback: send to where command was issued
         try:
             if update.message and hasattr(update.message, 'reply_text'):
-                await update.message.reply_text(message, parse_mode=parse_mode, disable_notification=silent)
+                await update.message.reply_text(message, parse_mode=parse_mode, disable_notification=silent, reply_markup=reply_markup)
                 logger.info("✅ Command response sent as fallback to original location (silent: %s)", silent)
             else:
                 # Last resort: send to main group without topic
@@ -104,7 +105,8 @@ async def send_command_response(update, context: CallbackContext, message: str, 
                     chat_id=GROUP_CHAT_ID,
                     text=message,
                     parse_mode=parse_mode,
-                    disable_notification=silent
+                    disable_notification=silent,
+                    reply_markup=reply_markup
                 )
                 logger.info("✅ Command response sent to main group as last resort (silent: %s)", silent)
         except Exception as fallback_error:

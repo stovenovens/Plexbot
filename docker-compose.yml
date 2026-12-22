@@ -11,5 +11,7 @@ services:
       - ./logs:/app/logs
       # This machine's daily update report, for /updates (see scripts/auto-update)
       - /var/lib/auto-update:/var/lib/auto-update:ro
+      # Lets the "Update now" button ask this machine to update
+      - /var/lib/auto-update/requests:/var/lib/auto-update/requests
     stop_signal: SIGTERM
     stop_grace_period: 10s

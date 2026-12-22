@@ -8,6 +8,9 @@ once a day, so it suits both an always-on Pi and a server that is off overnight.
 Each run leaves a report in /var/lib/auto-update/report.json, which Plexbot reads for
 /updates and its Telegram messages. Any user can read it, so it never holds secrets.
 
+Plexbot's "Update now" button leaves an empty file in /var/lib/auto-update/requests.
+auto-update.path notices it and starts this, and request.json says how it went.
+
   auto-update           what the timer runs: update if today's hasn't been done
   auto-update --now     update now, even if today's is done (still waits for streams)
   auto-update --check   show what is covered, change nothing
@@ -30,6 +33,8 @@ from pathlib import Path
 
 CONFIG_FILE = Path(os.getenv("AUTO_UPDATE_CONFIG", "/etc/auto-update.conf"))
 STATE_DIR = Path(os.getenv("AUTO_UPDATE_STATE", "/var/lib/auto-update"))
+REQUEST_DIR = STATE_DIR / "requests"
+DONE_FILE = STATE_DIR / "last-success"
 REBOOT_FLAG = Path("/var/run/reboot-required")
 MODULES_DIR = Path("/lib/modules")
 
@@ -127,12 +132,15 @@ def new_report():
             "packages": 0, "updated": [], "skipped": [], "problems": [], "reboot_needed": False}
 
 
-def save_report(report):
-    path = STATE_DIR / "report.json"
-    tmp = STATE_DIR / "report.json.tmp"
-    tmp.write_text(json.dumps(report, indent=2) + "\n")
+def save_json(name, data):
+    tmp = STATE_DIR / (name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
     os.chmod(str(tmp), 0o644)
-    os.replace(str(tmp), str(path))
+    os.replace(str(tmp), str(STATE_DIR / name))
+
+
+def save_report(report):
+    save_json("report.json", report)
 
 
 def refresh_reboot_flag():
@@ -150,6 +158,35 @@ def refresh_reboot_flag():
 def fail(report, problem):
     log("FAILED " + problem)
     report["problems"].append(problem)
+
+
+# --- Requests from Plexbot ---
+
+def waiting_requests():
+    """Request files, named after the ID Plexbot gave them. Their contents are never read."""
+    try:
+        return sorted(REQUEST_DIR.iterdir())
+    except OSError:
+        return []
+
+
+def take_requests():
+    ids = []
+    for path in waiting_requests():
+        try:
+            path.unlink()
+            ids.append(path.name)
+        except OSError as e:
+            log("Can't remove the request {}: {}".format(path, e))
+    return ids
+
+
+def retry_today():
+    """Forget that today's update was done, so the timer has another go"""
+    try:
+        DONE_FILE.unlink()
+    except FileNotFoundError:
+        pass
 
 
 # --- apt ---
@@ -356,15 +393,15 @@ def describe(error):
 
 
 def update(config, force):
+    """Returns "done", "problems", "streams" (someone is watching) or "not due\""""
     now = datetime.now()
     today = now.strftime("%Y-%m-%d")
-    done_file = STATE_DIR / "last-success"
     if not force:
         if now.hour < int(config["EARLIEST_HOUR"]):
-            return 0
-        if done_file.exists() and done_file.read_text().strip() == today:
+            return "not due"
+        if DONE_FILE.exists() and DONE_FILE.read_text().strip() == today:
             refresh_reboot_flag()
-            return 0
+            return "not due"
 
     report = new_report()
 
@@ -374,10 +411,11 @@ def update(config, force):
         log("Can't read Tautulli ({}), so waiting in case someone is watching".format(describe(e)))
         report["problems"].append("waiting: can't read Tautulli to see if anyone is watching")
         save_report(report)
-        return 1
+        retry_today()
+        return "problems"
     if streams:
         log("{} active stream(s), waiting for the next try".format(streams))
-        return 0
+        return "streams"
 
     update_apt(report)
     if docker_installed():
@@ -395,16 +433,46 @@ def update(config, force):
     save_report(report)
     if report["problems"]:
         log("Finished with problems, will try again next hour")
-        return 1
+        retry_today()
+        return "problems"
 
-    done_file.write_text(today + "\n")
+    DONE_FILE.write_text(today + "\n")
     log("All updates done")
     if will_reboot:
         log("Rebooting to finish the updates")
         run(["systemctl", "--no-block", "reboot"])
     elif needs_reboot:
         log("A reboot is needed to finish the updates")
-    return 0
+    return "done"
+
+
+def locked_update(config, force, lock):
+    """Update once no other run is going, and answer any requests from Plexbot"""
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if not waiting_requests():
+                log("Another update is already running")
+                return 0
+            # A request must be taken by someone, or systemd would start this again and again
+            pause(5)
+
+    requests = take_requests()
+    if requests:
+        log("Plexbot asked for this update")
+    result = "failed"
+    try:
+        result = update(config, force or bool(requests))
+    except Stopped:
+        result = "stopped"
+        retry_today()
+        raise
+    finally:
+        if requests:
+            save_json("request.json", {"ids": requests, "result": result})
+    return 1 if result == "problems" else 0
 
 
 def main():
@@ -424,12 +492,7 @@ def main():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(str(STATE_DIR / "lock"), "w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            log("Another update is already running")
-            return 0
-        try:
-            return update(config, args.now)
+            return locked_update(config, args.now, lock)
         except Stopped:
             log("Shutting down, will finish at the next start")
             return 0

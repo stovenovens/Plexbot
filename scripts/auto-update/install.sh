@@ -42,7 +42,7 @@ fi
 # Plexbot reads the report in here
 install -d -m 755 /var/lib/auto-update
 install -m 755 auto_update.py /usr/local/sbin/auto-update
-install -m 644 auto-update.service /etc/systemd/system/
+install -m 644 auto-update.service auto-update.path /etc/systemd/system/
 # A minute from 5 to 54, so this machine doesn't check at the same moment as everyone else
 minute=$((RANDOM % 50 + 5))
 minute=$(printf "%02d" "$minute")
@@ -60,8 +60,11 @@ echo
 read -rp "Turn on daily updates? The first one may start right away. [y/N] " answer
 case "$answer" in
     [Yy]*)
-        systemctl enable auto-update.timer
-        systemctl restart auto-update.timer
+        # Plexbot asks for an update by leaving a file in here. On the server it does that
+        # as the user /off logs in with, so install this while logged in as that user.
+        install -d -m 755 -o "${SUDO_USER:-root}" /var/lib/auto-update/requests
+        systemctl enable auto-update.timer auto-update.path
+        systemctl restart auto-update.timer auto-update.path
         echo "Daily updates are on. It checks at $minute minutes past each hour."
         echo "See what happened with: journalctl -u auto-update"
         ;;

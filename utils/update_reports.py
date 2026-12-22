@@ -1,19 +1,22 @@
 """
 Daily update and backup reports
 Reads what scripts/auto-update did on this machine and on the Plex server, and the
-server's backup summary, and tells admins
+server's backup summary, and tells admins. Also asks for an update when an admin
+presses "Update now".
 """
 
 import asyncio
 import json
 import logging
 import os
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import paramiko
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import PLEX_SERVER_IP, PLEX_SSH_USER, PLEX_SSH_PASSWORD, MELBOURNE_TZ, BACKUP_STATUS_FILE
 from utils.helpers import escape_md, send_admin_alert
@@ -22,12 +25,20 @@ logger = logging.getLogger(__name__)
 
 # Where auto-update leaves its report. docker-compose.yml shares this folder with the bot.
 REPORT_FILE = "/var/lib/auto-update/report.json"
+# An empty file in here asks for an update, and the result says how that went
+REQUEST_DIR = "/var/lib/auto-update/requests"
+RESULT_FILE = "/var/lib/auto-update/request.json"
 MAX_REPORT_BYTES = 64 * 1024
 
 # Last report from each machine (shown while it's off) and what admins were already told
 STATE_FILE = Path(__file__).parent.parent / "data" / "update_reports.json"
 
 CHECK_INTERVAL_MINUTES = 10
+
+# While a requested update runs, how often to look for its result and when to give up
+REQUEST_POLL_SECONDS = 20
+REQUEST_TIMEOUT = timedelta(hours=2)
+_watcher: Optional[asyncio.Task] = None
 
 # A machine that hasn't reported for this long is flagged in /updates
 STALE_DAYS = 3
@@ -64,7 +75,11 @@ def _save(path: Path, state: Dict):
 
 
 def load_state() -> Dict:
-    """{host: {"report": {...}, "seen": report time, "problems": problems last told}}"""
+    """
+    {host: {"report": {...}, "seen": report time, "problems": problems last told,
+            "machine": "local" or "server", "can_update": whether it takes requests,
+            "request": {"id", "asked"} while waiting for one, "result": the last answer}}
+    """
     return _load(STATE_FILE)
 
 
@@ -109,32 +124,64 @@ def parse_backup_status(raw: bytes) -> Dict:
     }
 
 
-def _read_local() -> Optional[bytes]:
-    try:
-        with open(REPORT_FILE, "rb") as f:
-            return f.read(MAX_REPORT_BYTES)
-    except FileNotFoundError:
-        return None
+def parse_result(raw: bytes) -> Dict:
+    data = json.loads(raw)
+    return {"ids": [str(x) for x in data["ids"]], "result": str(data["result"])}
 
 
-def _read_server() -> Dict[str, Optional[bytes]]:
-    """The server's update report and backup summary, in one login. None for a missing file."""
+def _read_local() -> Dict:
+    """This machine's files. None for a missing one."""
+    files = {}
+    # The result comes first: once it's there, the report it belongs to is too
+    for key, path in (("result", RESULT_FILE), ("update", REPORT_FILE)):
+        try:
+            with open(path, "rb") as f:
+                files[key] = f.read(MAX_REPORT_BYTES)
+        except FileNotFoundError:
+            files[key] = None
+    # False without the folder's own line in docker-compose.yml, as the rest is read-only
+    files["can_update"] = os.access(REQUEST_DIR, os.W_OK)
+    return files
+
+
+@contextmanager
+def _server_sftp():
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         ssh.connect(PLEX_SERVER_IP, username=PLEX_SSH_USER, password=PLEX_SSH_PASSWORD, timeout=10)
-        files = {}
         with ssh.open_sftp() as sftp:
             sftp.get_channel().settimeout(10)
-            for key, path in (("update", REPORT_FILE), ("backup", BACKUP_STATUS_FILE)):
-                try:
-                    with sftp.open(path, "rb") as f:
-                        files[key] = f.read(MAX_REPORT_BYTES)
-                except FileNotFoundError:
-                    files[key] = None
-        return files
+            yield sftp
     finally:
         ssh.close()
+
+
+def _read_server() -> Dict:
+    """The server's files, in one login. None for a missing one."""
+    files = {}
+    with _server_sftp() as sftp:
+        for key, path in (("result", RESULT_FILE), ("update", REPORT_FILE), ("backup", BACKUP_STATUS_FILE)):
+            try:
+                with sftp.open(path, "rb") as f:
+                    files[key] = f.read(MAX_REPORT_BYTES)
+            except FileNotFoundError:
+                files[key] = None
+        try:
+            sftp.stat(REQUEST_DIR)
+            files["can_update"] = True
+        except FileNotFoundError:
+            files["can_update"] = False
+    return files
+
+
+def _ask_local(request_id: str):
+    Path(REQUEST_DIR, request_id).touch()
+
+
+def _ask_server(request_id: str):
+    with _server_sftp() as sftp:
+        sftp.open(f"{REQUEST_DIR}/{request_id}", "w").close()
 
 
 async def _read(name: str, read):
@@ -157,24 +204,31 @@ def _parsed(name: str, raw: Optional[bytes], parse):
         return None
 
 
-async def refresh_reports() -> Dict:
+async def refresh_reports(machines=("local", "server")) -> Dict:
     """
-    Read both machines' update reports and the server's backup summary, keeping the
+    Read the machines' update reports and the server's backup summary, keeping the
     last of each while the server is off. Returns the update reports.
     """
-    local = await _read("this machine", _read_local)
-    server = None
-    if PLEX_SERVER_IP and PLEX_SSH_USER:
+    local = server = None
+    if "local" in machines:
+        local = await _read("this machine", _read_local)
+    if "server" in machines and PLEX_SERVER_IP and PLEX_SSH_USER:
         server = await _read("the Plex server", _read_server)
 
-    reports = [r for r in (
-        _parsed("update report on this machine", local, parse_report),
-        _parsed("update report on the Plex server", (server or {}).get("update"), parse_report),
-    ) if r]
     state = load_state()
-    for report in reports:
-        state.setdefault(report["host"], {})["report"] = report
-    if reports:
+    for machine, name, files in (("local", "this machine", local), ("server", "the Plex server", server)):
+        if machine not in machines:
+            continue
+        for entry in state.values():
+            if entry.get("machine") == machine:
+                entry["can_update"] = False  # until it answers below
+        report = _parsed(f"update report on {name}", (files or {}).get("update"), parse_report)
+        if report:
+            state.setdefault(report["host"], {}).update(
+                report=report, machine=machine, can_update=files["can_update"],
+                result=_parsed(f"update result on {name}", files["result"], parse_result),
+            )
+    if state:
         _save_state(state)
 
     if server is not None:
@@ -287,7 +341,8 @@ async def check_update_reports(bot: Bot):
     """
     for host, entry in (await refresh_reports()).items():
         report = entry["report"]
-        if entry.get("seen") == report["time"]:
+        # watch_requests() reports on an update an admin asked for
+        if entry.get("seen") == report["time"] or entry.get("request"):
             continue
 
         told = entry.get("problems", [])
@@ -314,3 +369,109 @@ async def check_update_reports(bot: Bot):
         _save_state(state)
 
     await check_backup_status(bot)
+
+
+# --- Update now ---
+
+def update_keyboard(state: Dict) -> Optional[InlineKeyboardMarkup]:
+    """A button for each machine that can be asked to update right now"""
+    rows = []
+    for host, entry in sorted(state.items()):
+        if entry.get("request"):
+            rows.append([InlineKeyboardButton(f"⏳ Updating {host}…", callback_data=f"updatenow_{entry['machine']}")])
+        elif entry.get("can_update"):
+            rows.append([InlineKeyboardButton(f"🔄 Update {host} now", callback_data=f"updatenow_{entry['machine']}")])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def request_update(bot: Bot, machine: str) -> str:
+    """Ask a machine to update. Returns what to tell the person who pressed the button."""
+    state = load_state()
+    host = next((h for h, e in state.items() if e.get("machine") == machine), None)
+    if not host:
+        return "❌ I don't know that machine any more. Send /updates again."
+    if state[host].get("request"):
+        return f"⏳ {host} is already updating. I'll message you when it's done."
+
+    # Saved first, so a second press or a restart of the bot can't lose track of it
+    request_id = uuid.uuid4().hex
+    state[host]["request"] = {"id": request_id, "asked": datetime.now(MELBOURNE_TZ).isoformat()}
+    _save_state(state)
+    try:
+        await asyncio.to_thread(_ask_local if machine == "local" else _ask_server, request_id)
+    except Exception as e:
+        logger.error("❌ Couldn't ask %s to update: %s", host, e or type(e).__name__)
+        state = load_state()
+        state[host].pop("request", None)
+        _save_state(state)
+        if isinstance(e, PermissionError):
+            return f"❌ I'm not allowed to ask {host} to update. Install auto-update there again."
+        return f"❌ Couldn't reach {host}. It may be off."
+    logger.info("🔄 Asked %s to update", host)
+    start_watching(bot)
+    return f"🔄 Updating {host}. I'll message you when it's done."
+
+
+def start_watching(bot: Bot):
+    """Watch for requested updates finishing. Also called at startup, as an update can restart the bot."""
+    global _watcher
+    if (_watcher is None or _watcher.done()) and any(e.get("request") for e in load_state().values()):
+        _watcher = asyncio.create_task(watch_requests(bot))
+
+
+async def watch_requests(bot: Bot):
+    while True:
+        machines = {e["machine"] for e in load_state().values() if e.get("request")}
+        if not machines:
+            return
+        try:
+            await check_requests(bot, machines)
+        except Exception as e:
+            logger.error("❌ Couldn't check on a requested update: %s", e)
+        await asyncio.sleep(REQUEST_POLL_SECONDS)
+
+
+async def check_requests(bot: Bot, machines):
+    """Tell admins about each requested update that has finished, or never answered"""
+    for host, entry in (await refresh_reports(machines)).items():
+        request = entry.get("request")
+        if not request:
+            continue
+        result = entry.get("result") or {}
+        answered = request["id"] in result.get("ids", [])
+        expired = datetime.now(MELBOURNE_TZ) - datetime.fromisoformat(request["asked"]) > REQUEST_TIMEOUT
+        if not (answered or expired):
+            continue
+
+        outcome = result["result"] if answered else "no answer"
+        text = _outcome_text(host, outcome, entry["report"])
+        if not await send_admin_alert(bot, text) and not expired:
+            continue  # try again on the next look
+
+        state = load_state()
+        state[host].pop("request", None)
+        if outcome in ("done", "problems"):
+            # Already told here, so the regular check needn't repeat it
+            state[host].update(seen=entry["report"]["time"], problems=entry["report"]["problems"])
+        _save_state(state)
+
+
+def _outcome_text(host: str, outcome: str, report: Dict) -> str:
+    """How a requested update went, in MarkdownV2"""
+    name = escape_md(host)
+    if outcome == "done":
+        details = _details(report)
+        if not (report["updated"] or report["packages"]):
+            details.insert(0, "Everything was already up to date")
+        return "\n".join([f"✅ *Finished updating {name}*"] + details)
+    if outcome == "problems":
+        return "\n".join([f"❌ *Update problem on {name}*"] + _details(report)
+                         + ["It will try again within the hour\\."])
+    if outcome == "streams":
+        return f"▶️ *Didn't update {name}*\nSomeone is watching Plex\\. Try again when they've finished\\."
+    if outcome == "stopped":
+        return f"🔌 *{name} shut down before it finished updating*\nIt will carry on next time it's on\\."
+    if outcome == "no answer":
+        return (f"❓ *No answer from {name}*\nI asked it to update 2 hours ago\\. If it's on, see what happened "
+                "with `journalctl -u auto-update`\\.")
+    return f"❌ *The update on {name} stopped unexpectedly*\nSee what happened with `journalctl -u auto-update`\\."

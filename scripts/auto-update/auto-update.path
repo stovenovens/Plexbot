@@ -1,0 +1,9 @@
+[Unit]
+Description=Start an update when Plexbot asks for one
+
+[Path]
+# If an update is already running, systemd looks again when it finishes
+DirectoryNotEmpty=/var/lib/auto-update/requests
+
+[Install]
+WantedBy=paths.target

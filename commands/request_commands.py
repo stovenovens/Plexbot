@@ -127,6 +127,24 @@ def spell_correct_query(query: str) -> str | None:
     return " ".join(corrected) if changed else None
 
 
+# Longer queries skip join_adjacent_words, since every variant is another TMDB request
+_MAX_JOIN_WORDS = 8
+
+
+def join_adjacent_words(query: str) -> list[str]:
+    """
+    Variants of the query with one pair of neighbouring words joined, for titles
+    typed with an extra space ("edward scissor hands" → "edward scissorhands").
+    """
+    words = query.split()
+    if len(words) > _MAX_JOIN_WORDS:
+        return []
+    return [
+        " ".join(words[:i] + [words[i] + words[i + 1]] + words[i + 2:])
+        for i in range(len(words) - 1)
+    ]
+
+
 def parse_query_qualifiers(query: str) -> dict:
     """
     Strip network/country/year hints from a search query.
@@ -485,7 +503,8 @@ class RequestManager:
 
         # Build the fallback chain (deduplicated, preserving order)
         candidates: list[str] = []
-        for q in [clean, raw_query, _ARTICLES.sub("", clean).strip(), spell_correct_query(clean)]:
+        joined = join_adjacent_words(clean)
+        for q in [clean, raw_query, _ARTICLES.sub("", clean).strip(), spell_correct_query(clean), *joined]:
             q = (q or "").strip()
             if q and q not in candidates:
                 candidates.append(q)
@@ -497,7 +516,9 @@ class RequestManager:
             if results:
                 logger.info("%s search succeeded with query '%s' (raw: '%s')", label, attempt, raw_query)
                 countries = parsed["preferred_countries"]
-                return rank_results(results, clean, countries, year, raw_query), None, attempt, countries
+                # Rank joined words against the joined spelling, as that's what the title uses
+                rank_query = attempt if attempt in joined else clean
+                return rank_results(results, rank_query, countries, year, raw_query), None, attempt, countries
             logger.info("%s search returned no results for '%s', trying next fallback", label, attempt)
 
         return [], None, raw_query, []

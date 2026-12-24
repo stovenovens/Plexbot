@@ -5,13 +5,14 @@ Similar to Searcharr but simplified for group chat use without authentication
 """
 
 import asyncio
+import math
 import re
 import logging
 from datetime import datetime
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from httpx import AsyncClient
+from httpx import AsyncClient, TimeoutException
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein as _Lev
 from spellchecker import SpellChecker
@@ -206,6 +207,13 @@ def has_title_match(results: list, query: str) -> bool:
     )
 
 
+def normalise_title(text: str | None) -> str:
+    """Lower-case title without punctuation or a leading article: "The Lion King" → "lion king" """
+    text = re.sub(r"['’]", "", (text or "").lower())
+    text = " ".join(re.sub(r"[^\w]+", " ", text).split())
+    return _ARTICLES.sub("", text)
+
+
 def rank_results(results: list, original_query: str, preferred_countries: list, year: int | None,
                  raw_query: str = "") -> list:
     """
@@ -213,11 +221,12 @@ def rank_results(results: list, original_query: str, preferred_countries: list, 
       - rapidfuzz title similarity (handles typos & word-order differences)
       - origin_country match bonus
       - release year proximity bonus
+      - popularity, so the well-known one of several similar titles comes first
       - raw_query as typed, so a title that contains a year ("Blade Runner 2049") wins
 
     TMDB's own ranking is preserved for equal scores (stable sort).
     """
-    query_lower = original_query.lower()
+    wanted = normalise_title(original_query)
     raw_lower = raw_query.lower().strip()
 
     def score(show):
@@ -228,10 +237,12 @@ def rank_results(results: list, original_query: str, preferred_countries: list, 
             return 1000  # The "year" was part of the title
 
         # Best of regular title vs original title
-        similarity = max(
-            fuzz.token_sort_ratio(query_lower, title),
-            fuzz.token_sort_ratio(query_lower, original_title),
-        )
+        titles = (normalise_title(title), normalise_title(original_title))
+        similarity = max(fuzz.token_sort_ratio(wanted, t) for t in titles)
+
+        # Larger than the popularity bonus, so "Toy Story 2" never loses to a more popular "Toy Story 3"
+        exact_bonus = 10 if wanted in titles else 0
+        popularity_bonus = min(8, 2 * math.log2(1 + (show.get("popularity") or 0)))
 
         country_bonus = 0
         if preferred_countries:
@@ -252,7 +263,7 @@ def rank_results(results: list, original_query: str, preferred_countries: list, 
                 except ValueError:
                     pass
 
-        return similarity + country_bonus + year_bonus
+        return similarity + exact_bonus + popularity_bonus + country_bonus + year_bonus
 
     return sorted(results, key=score, reverse=True)
 
@@ -359,6 +370,14 @@ def escape_search_message(query: str) -> str:
     """Create a properly escaped search message"""
     return f"🔍 Searching for: *{escape_md(query)}*"
 
+
+def describe_tmdb_error(error: Exception) -> str:
+    """Never empty, unlike str() of a timeout, so callers can check for an error by truthiness"""
+    if isinstance(error, TimeoutException):
+        return "TMDB took too long to respond. Please try again."
+    return str(error) or type(error).__name__
+
+
 class RequestManager:
     """Manages request sessions and TMDB/Sonarr/Radarr interactions"""
     
@@ -418,7 +437,7 @@ class RequestManager:
                         removed, len(expired), len(orphaned))
         return removed
 
-    async def search_tmdb_movie(self, query: str, page: int = 1):
+    async def search_tmdb_movie(self, query: str, page: int = 1, year: int | None = None):
         """Search for movies using TMDB API"""
         if not TMDB_BEARER_TOKEN:
             return None, "TMDB API not configured"
@@ -427,6 +446,8 @@ class RequestManager:
             headers = {"Authorization": f"Bearer {TMDB_BEARER_TOKEN}", "accept": "application/json"}
             async with AsyncClient() as client:
                 params = {"query": query, "page": page, "language": "en-US"}
+                if year:
+                    params["year"] = year
                 resp = await client.get(
                     "https://api.themoviedb.org/3/search/movie", 
                     headers=headers, 
@@ -440,10 +461,11 @@ class RequestManager:
                     return None, f"TMDB API error: {resp.status_code}"
                     
         except Exception as e:
-            logger.error("❌ TMDB movie search failed: %s", e)
-            return None, str(e)
+            error = describe_tmdb_error(e)
+            logger.error("❌ TMDB movie search failed: %s", error)
+            return None, error
     
-    async def search_tmdb_tv(self, query: str, page: int = 1):
+    async def search_tmdb_tv(self, query: str, page: int = 1, year: int | None = None):
         """Search for TV series using TMDB API"""
         if not TMDB_BEARER_TOKEN:
             return None, "TMDB API not configured"
@@ -452,6 +474,8 @@ class RequestManager:
             headers = {"Authorization": f"Bearer {TMDB_BEARER_TOKEN}", "accept": "application/json"}
             async with AsyncClient() as client:
                 params = {"query": query, "page": page, "language": "en-US"}
+                if year:
+                    params["first_air_date_year"] = year
                 resp = await client.get(
                     "https://api.themoviedb.org/3/search/tv", 
                     headers=headers, 
@@ -465,8 +489,9 @@ class RequestManager:
                     return None, f"TMDB API error: {resp.status_code}"
                     
         except Exception as e:
-            logger.error("❌ TMDB TV search failed: %s", e)
-            return None, str(e)
+            error = describe_tmdb_error(e)
+            logger.error("❌ TMDB TV search failed: %s", error)
+            return None, error
 
     async def smart_search_tv(self, raw_query: str) -> tuple[list, str | None, str, list]:
         """Smart search for TV series, see _smart_search"""
@@ -474,7 +499,29 @@ class RequestManager:
 
     async def smart_search_movie(self, raw_query: str) -> tuple[list, str | None, str, list]:
         """Smart search for movies, see _smart_search"""
-        return await self._smart_search(raw_query, self.search_tmdb_movie, "🎬 Movie")
+        results, error, used_query, _ = await self._smart_search(raw_query, self.search_tmdb_movie, "🎬 Movie")
+        # TMDB movie results don't include a country, so country hints can't affect the order
+        return results, error, used_query, []
+
+    async def _search_with_year(self, search, query: str, year: int | None) -> tuple[list | None, str | None]:
+        """
+        Search with and without the year filter, and merge the results.
+
+        The filter finds titles that would be past the first page ("Halloween 2018").
+        The plain search is still needed for years that are part of the title
+        ("Blade Runner 2049") or slightly off.
+        """
+        if not year or str(year) in query:
+            return await search(query)
+
+        responses = await asyncio.gather(search(query, year=year), search(query))
+        merged = {}
+        for results, error in responses:
+            if error:
+                return None, error
+            for result in results:
+                merged.setdefault(result.get("id"), result)
+        return list(merged.values()), None
 
     async def _smart_search(self, raw_query: str, search, label: str) -> tuple[list, str | None, str, list]:
         """
@@ -493,7 +540,7 @@ class RequestManager:
         year = parsed["year"]
 
         if clean != title:
-            results, error = await search(title)
+            results, error = await self._search_with_year(search, title, year)
             if error:
                 return [], error, title, []
             if has_title_match(results, title):
@@ -510,7 +557,7 @@ class RequestManager:
                 candidates.append(q)
 
         for attempt in candidates:
-            results, error = await search(attempt)
+            results, error = await self._search_with_year(search, attempt, year)
             if error:
                 return [], error, attempt, []
             if results:

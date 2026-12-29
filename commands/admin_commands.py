@@ -23,6 +23,9 @@ from utils.server_status import scheduled_wake
 
 logger = logging.getLogger(__name__)
 
+# Setup help for people using the server. Its addresses are lowercase; /Plex doesn't work.
+GUIDE_URL = "https://mediaclients.wiki"
+
 async def debug_command(update, context: CallbackContext):
     """Debug command to check bot status and scheduler"""
     try:
@@ -283,6 +286,8 @@ async def welcome_command(update, context: CallbackContext):
         msg += "\\- `/movie <title>` \\- Request a movie\n"
         msg += "\\- `/series <title>` \\- Request a TV series\n"
         msg += "\\- `/info` \\- View all available commands\n\n"
+        msg += "*Setting Up Plex:*\n"
+        msg += f"Setup guides for each kind of device, and help with problems: [mediaclients\\.wiki]({GUIDE_URL}/plex/)\n\n"
         msg += "*Request System:*\n"
         msg += "Search and request movies/TV shows directly from TMDB\\. "
         msg += "Content is automatically added to Radarr/Sonarr for download\\. "
@@ -476,8 +481,9 @@ async def new_member_handler(update, context):
             msg = (
                 f"👋 Welcome to the Plex group, *{escape_md(name)}*\\!\n\n"
                 f"🎬 *Before you start streaming:*\n"
+                f"• [Accept your Plex invite]({GUIDE_URL}/plex/plex-invite/)\n"
                 f"• Download the Plex app on your device and sign in with your Plex account\n"
-                f"• Set up your Plex app per device using [this guide](https://mediaclients.wiki/Plex)\n"
+                f"• [Choose the best settings]({GUIDE_URL}/plex/#devices) on each device you use\n"
                 f"• Test playback before requesting anything \\- make sure video and audio are working correctly\n\n"
                 f"🤖 *Once you're set up, this bot lets you:*\n"
                 f"• `/movie <title>` \\- Request a movie\n"
@@ -485,7 +491,9 @@ async def new_member_handler(update, context):
                 f"• `/np` \\- See what's currently playing\n"
                 f"• `/myrequests` \\- Check your request status\n"
                 f"• `/info` \\- View all available commands\n\n"
-                f"If you run into any issues, tag an admin\\. Enjoy\\! 🍿"
+                f"📖 *Need help?* Step\\-by\\-step guides are at [mediaclients\\.wiki]({GUIDE_URL}/plex/), "
+                f"including how to [fix common problems]({GUIDE_URL}/plex/help/)\\.\n\n"
+                f"If you're still stuck, tag an admin\\. Enjoy\\! 🍿"
             )
 
             await context.bot.send_message(
